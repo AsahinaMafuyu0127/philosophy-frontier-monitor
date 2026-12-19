@@ -21,7 +21,7 @@ from philosophy_frontier_monitor.cnki_review import (
     assess_cnki_record,
     load_reviewed_evidence,
 )
-from philosophy_frontier_monitor.pipeline import _cnki_issues_in_window
+from philosophy_frontier_monitor.journal_evidence import cnki_issues_in_window
 from philosophy_frontier_monitor.sources.cnki_space import CnkiIssue, parse_result_page
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -159,7 +159,7 @@ def test_conflicting_explicit_month_is_withheld(tmp_path) -> None:
     )
     enriched = _cnki_issues_with_dates(config, (issue,))[0]
     assert enriched.date_conflict and enriched.label_month is None
-    selected, missing, outside = _cnki_issues_in_window(
+    selected, missing, outside = cnki_issues_in_window(
         (enriched,), window_start=datetime(2026, 9, 21, tzinfo=UTC),
         window_end=datetime(2026, 9, 28, tzinfo=UTC), timezone=UTC,
     )

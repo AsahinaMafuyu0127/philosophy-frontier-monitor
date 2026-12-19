@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from .cnki_review import CnkiReviewError, assess_cnki_record, load_reviewed_evidence
 from .config import WatchlistConfig
+from .issue_dates import IssueDates
 from .normalize import normalize_title
 from .official_journals import list_issues
 from .sources.cnki_space import CnkiIssue, CnkiScan
@@ -18,24 +19,24 @@ from .sources.cnki_space import CnkiIssue, CnkiScan
 
 def _merge_date_evidence(
     issue: CnkiIssue,
+    dates: IssueDates,
     *,
-    labels: set[int],
-    day_months: set[int],
-    days: set[str],
-    urls: tuple[str, ...],
+    article_dates: bool = False,
 ) -> CnkiIssue:
-    """Prefer an explicit issue label; expose disagreement instead of overwriting it."""
-    months = labels or day_months
+    """Use the explicit issue month first. Only fall back to days in this issue year."""
+    labels = {int(label[-2:]) for label in dates.labels}
+    months = labels or {int(day[5:7]) for day in dates.days if int(day[:4]) == issue.year}
     if issue.label_month is not None and not labels:
         months = {issue.label_month}
     if issue.label_month is not None:
         months.add(issue.label_month)
-    conflict = issue.date_conflict or len(months) > 1
+    # Different articles in one issue may have distinct online publication days.
+    conflict = issue.date_conflict or len(months) > 1 or (not article_dates and dates.conflict)
     return replace(
         issue,
         label_month=next(iter(months)) if len(months) == 1 and not conflict else None,
-        date_evidence_urls=tuple(dict.fromkeys((*issue.date_evidence_urls, *urls))),
-        publication_date=next(iter(days)) if len(days) == 1 else issue.publication_date,
+        date_evidence_urls=tuple(dict.fromkeys((*issue.date_evidence_urls, *dates.urls))),
+        publication_date=dates.day if dates.day else issue.publication_date,
         date_conflict=conflict,
     )
 
@@ -58,15 +59,9 @@ def _official_months_for_cnki(
         evidence = reviewed_by_identity.get(identity(issue.venue, issue.year, issue.issue), ())
         enriched.append(_merge_date_evidence(
             issue,
-            labels={int(item.label_month[-2:]) for item in evidence if item.label_month},
-            day_months={
-                int(item.issue_published_on[5:7]) for item in evidence
-                if item.issue_published_on and int(item.issue_published_on[:4]) == issue.year
-            },
-            days={item.issue_published_on for item in evidence if item.issue_published_on},
-            urls=tuple(
-                item.evidence_url for item in evidence
-                if item.label_month or item.issue_published_on
+            IssueDates.collect(
+                (item.label_month, item.issue_published_on, item.evidence_url)
+                for item in evidence
             ),
         ))
     return tuple(enriched)
@@ -95,18 +90,11 @@ def enrich_cnki_issues_with_dates(config: WatchlistConfig, issues: tuple[CnkiIss
         )
         enriched.append(_merge_date_evidence(
             issue,
-            labels={
-                int(item.issue_label_month[-2:]) for item in evidence
-                if item.issue_label_month
-            },
-            day_months={
-                int(item.publication_date[5:7]) for item in evidence if item.publication_date
-            },
-            days={item.publication_date for item in evidence if item.publication_date},
-            urls=tuple(
-                item.evidence_url for item in evidence
-                if item.issue_label_month or item.publication_date
+            IssueDates.collect(
+                (item.issue_label_month, item.publication_date, item.evidence_url)
+                for item in evidence
             ),
+            article_dates=True,
         ))
     return tuple(enriched)
 

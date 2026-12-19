@@ -9,6 +9,23 @@ Use this skill to search existing philosophy papers and maintain a transparent,
 category-based watchlist for newly published papers. The researcher judges
 scholarly quality and importance; available citation counts only order search results.
 
+## Keep interpretation and decisions with the researcher
+
+Report bibliographic facts, source links, coverage gaps and the rule that admitted or
+withheld each record. Leave interpretation of a paper, its significance, its relation to
+the researcher's argument and reading priorities to the researcher. Never infer a
+scholarly endorsement from a category, a keyword match or a citation count.
+Apply documented mechanical checks and existing confirmed decisions. For a disputed
+identity, type or year, collect the conflicting fields and primary sources side by side.
+Only record a new manual decision after the researcher confirms it. Leave undecided
+items pending and continue the rest of the run without waiting for a response.
+
+For an existing weekly report, use `pfm weekly-audit --run-id <id>` to compare the
+file with its committed digest and inspect recorded counts. Preserve edited reports.
+A missing legacy digest cannot establish a match. Use `journal_coverage_gaps` in the
+audit or private queues to locate gaps. Check the corresponding source pages and
+report missing fields without filling them by inference. Never sum overlapping gaps.
+
 ## Choose the requested mode
 
 - **Search existing papers by interests or tags:** read
@@ -23,7 +40,7 @@ scholarly quality and importance; available citation counts only order search re
   supplies the publication year. A `--type-reviews` entry alone never bypasses
   this date gate. The private search review queue lists these records as
   `year_review_pending`, with their source URL, title, and author; inspect
-  accessible promising works and save an exact bibliography decision before
+  accessible records and save only researcher-confirmed bibliography decisions before
   rerunning. Without year bounds, include all verified matching papers even when
   feed dates, year hints, or publication dates are missing; do not impose the
   default yearly-result page size or invent a recent-year window. In user
@@ -31,7 +48,7 @@ scholarly quality and importance; available citation counts only order search re
   counts. Follow the individual document-review process in
   [work-type-policy.md](references/work-type-policy.md) for conflicting, unknown,
   and apparently clear but suspect source types: generate a private queue,
-  inspect each accessible work, save exact evidence-bound decisions, and rerun
+  inspect each accessible work, save confirmed decisions with their evidence, and rerun
   the same filters with `--type-reviews`. Confirmed results also appear in the
   private queue so an original publisher's editorial label can correct an
   OpenAlex article label. A type decision alone never establishes a DOI, year,
@@ -484,21 +501,21 @@ for existing schedules and configuration consistency.
    `review` article type, and withhold supported-versus-unsupported conflicts
    or unknown controlled values instead of defaulting them to `article`.
    Treat this as a provisional classification, not the end of the investigation.
-   When the report has work-type conflicts, Codex must work through the complete
+   When the report has work-type conflicts, Codex must gather evidence for the complete
    review queue itself, prioritizing candidates with publication or arrival
    evidence inside the requested seven-day window. Run `pull-now` with
    `--review-queue-file` in the private state directory, or `weekly-run --dry-run`
    with that option before committing a weekly report. Open each conflicting
    PhilPapers/PhilArchive record and, where available, the actual manuscript,
    paper, or publisher page. Verify identity and inspect enough of the work
-   (title page, body, structure, references and source designation) to decide
-   whether it is a supported paper form, manuscript/preprint, or an excluded
+   (title page, body, structure, references and source designation) to document
+   the source labels for a supported paper form, manuscript/preprint, or an excluded
    book, chapter, abstract, review, dataset, etc. Do not infer type solely from
    a file extension, an abstract using the word "paper", or a database label.
-   Do not ask the user to routinely classify these items. If neither the work
+   Group unresolved records for the researcher. If neither the work
    nor sufficiently specific primary bibliographic evidence is accessible,
    leave that item unresolved and state the precise evidence gap.
-   Save each justified decision in a Git-ignored private JSON file in the
+   Save each researcher-confirmed decision in a Git-ignored private JSON file in the
    schema of [references/work-type-policy.md](references/work-type-policy.md),
    using the queue's exact PhilPapers URL, title and evidence fingerprint.
    Re-run `pull-now` with `--as-of` equal to the initial queue's `window_end`,
@@ -525,15 +542,15 @@ for existing schedules and configuration consistency.
    high-confidence orthographic similarity. Do not reduce identity to literal
    title or surname equality. A cross-language title pair without a shared
    identifier remains `review_required`; the agent may inspect the two works
-   and document an evidence-based pair decision, but deterministic code must not silently
-   merge it.
+   and present source evidence for the researcher to decide. Keep the pair separate
+   until the researcher confirms the relationship.
    When a specific Crossref or OpenAlex record triggers semantic identity
    review, write `--review-queue-file` inside the private state directory and
    inspect its `identity_review_pairs`: source, external record ID, title,
    authors, DOI, date, comparison reason, and evidence fingerprint. Open the
-   PhilPapers record, external record and available publisher evidence before
-   deciding whether this exact pair is `equivalent` or `distinct`; leave it
-   unresolved when evidence is insufficient. Save the decision with its
+   PhilPapers record, external record and available publisher evidence and
+   present the exact pair for review. Only the researcher may resolve a disputed
+   pair as `equivalent` or `distinct`. Save the confirmed decision with its
    evidence URLs and note in a private `schema_version: 1` JSON file, following
    [the pair-review policy](references/identity-review-policy.md), then rerun
    `weekly-run`, `pull-now`, or `search` with `--identity-reviews`. For an exact

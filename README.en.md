@@ -206,7 +206,7 @@ records still awaiting review.
 
 The latest tagged application release is [`v0.4.0`](https://github.com/AsahinaMafuyu0127/philosophy-frontier-monitor/releases/tag/v0.4.0).
 The current code also includes individual work-type, bibliography, and identity review improvements beyond that release; its internal
-evidence-pipeline version is `0.6.2`.
+evidence-pipeline version is `0.7.0`.
 
 | Capability | Current status |
 |---|---|
@@ -252,6 +252,25 @@ databases, and complete reports local. Report vulnerabilities involving credenti
 data through GitHub Private Vulnerability Reporting as described in [SECURITY.md](SECURITY.md).
 
 ## Technical update
+
+### 20 December 2026 · Protect committed reports and retain source evidence
+
+Weekly jobs sharing a database can retrieve records concurrently. Before writing, each job
+rechecks the window, filename and checkpoints under a write lock. Run `pfm weekly-audit`
+to check files without changing them, optionally with `--run-id`. The audit identifies
+legacy reports without a digest and preserves manual edits. The first writable upgrade
+backs up the old database before migrating to schema 8. See the
+[publication policy](references/monitoring-policy.md#73-周运行的提交顺序).
+
+All three modes share feed loading, bibliographic comparisons and issue-date evidence.
+Run statistics and WorkBuddy audits distinguish missing, unreadable and incomplete
+publisher catalogues from the records actually searched. The Skill presents source fields,
+links and discrepancies. Researchers interpret papers, choose readings and settle disputes.
+
+Offline tests covered interleaved database connections, retry after interruption, report
+verification and all three modes. Live sources were not tested. This branch update creates
+no version tag or GitHub Release.
+
 
 ### 21 November 2026 · Search Chinese sources from confirmed feeds by default
 

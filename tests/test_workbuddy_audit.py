@@ -195,6 +195,10 @@ def test_monitoring_sources_split_sections_and_missing_state(helper, mode):
     assert out["queue_binding"]["status"] == "window_matched"
     assert out["queue_binding"]["same_run_proven"] is False
     assert out["reported_counts"]["confirmed_source_arrivals"]["value"] == 2
+    assert out["reported_counts"]["publisher_read_failed"]["state"] == "absent"
+    result["stats"]["publisher_read_failed"] = 1
+    updated = helper.audit(result, queue, ["PAPER"])
+    assert updated["reported_counts"]["publisher_read_failed"]["value"] == 1
     assert out["display_section_counts"]["recently_arrived"]["value"] == 1
     assert out["display_section_counts"]["recently_changed"]["value"] == 1
     assert len(out["sources"]["report_coverage"]) == 3

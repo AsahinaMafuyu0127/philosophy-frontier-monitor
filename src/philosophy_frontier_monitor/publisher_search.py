@@ -14,6 +14,7 @@ from itertools import groupby
 from unicodedata import normalize
 
 from .config import WatchlistConfig, plan_chinese_queries
+from .issue_dates import IssueDates
 from .journal_collection import PublisherArticle, _title_digest
 from .official_journals import load_catalog
 
@@ -168,9 +169,10 @@ def _select_publisher_papers(
         issues += 1
         articles += len(snapshot)
         evidence = dates.get(key, ())
-        months = {row["label_month"] for row in evidence if row["label_month"]}
-        days = {row["issue_published_on"] for row in evidence if row["issue_published_on"]}
-        date_urls = tuple(dict.fromkeys(row["evidence_url"] for row in evidence))
+        reviewed = IssueDates.collect(
+            (row["label_month"], row["issue_published_on"], row["evidence_url"])
+            for row in evidence
+        )
         for row in snapshot:
             with_text += bool(row["abstract"] or row["keywords"])
             fields = tuple(
@@ -184,9 +186,7 @@ def _select_publisher_papers(
                     *key, row["title"], row["author"], row["url"], row["catalogue_url"],
                     row["first_observed_at"], row["abstract"], row["keywords"],
                 ), journal, fields,
-                next(iter(months)) if len(months) == 1 else None,
-                next(iter(days)) if len(days) == 1 else None,
-                date_urls, len(months) > 1 or len(days) > 1,
+                reviewed.label, reviewed.day, reviewed.urls, reviewed.conflict,
             )
             if window is not None:
                 bounds = _publication_bounds(lead)

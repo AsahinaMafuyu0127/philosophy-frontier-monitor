@@ -23,33 +23,33 @@ from .cnki_review import (
     assess_cnki_overlaps,
 )
 from .config import WatchlistConfig, plan_chinese_queries
+from .evidence import compare_candidate, title_signals, type_signals
+from .feed_runtime import (
+    FeedLoader,
+    MergedCandidate,
+    PipelineError,
+    ProgressReporter,
+    bibliographic_error_opens_circuit,
+    load_all_feeds,
+    load_philpapers_feed,
+    load_runtime,
+    merge_feed_snapshots,
+)
 from .identity import (
     IdentityComparison,
     IdentityMatchLevel,
     IdentityReviewRequired,
     authors_equivalent,
-    compare_bibliographic_identity,
 )
 from .identity_reviews import (
     ReviewedIdentity,
     identity_evidence_fingerprint,
     resolve_identity_review,
 )
+from .journal_evidence import cnki_review_assessments
 from .models import DateValue, InterestProfile, TaxonomySnapshot, WorkTypeEvidence
-from .pipeline import (
-    EXPLICIT_UNSUPPORTED_TITLE_HINTS,
-    FeedLoader,
-    MergedCandidate,
-    PipelineError,
-    ProgressReporter,
-    _bibliographic_error_opens_circuit,
-    _cnki_review_assessments,
-    _load_all_feeds,
-    _load_runtime,
-    load_philpapers_feed,
-    merge_feed_snapshots,
-)
 from .publisher_search import PublisherSearchResult, publisher_keywords, search_publisher_papers
+from .report_facts import journal_stats
 from .sources.cnki_space import CnkiRecord, CnkiScan, scan_cnki_space
 from .sources.crossref import CrossrefError, CrossrefWork
 from .sources.crossref import find_exact_work as find_crossref_work
@@ -77,7 +77,6 @@ from .work_type_reviews import (
 )
 from .work_types import (
     SUPPORTED_CANONICAL_WORK_TYPES,
-    WorkTypeSignal,
     is_supported_work_type,
     resolve_work_type,
     resolve_work_type_evidence,
@@ -185,19 +184,6 @@ class PaperSearchResult:
     publisher_papers: PublisherSearchResult | None = None
 
 
-def _identity(candidate: MergedCandidate, work: OpenAlexWork | CrossrefWork) -> IdentityMatchLevel:
-    if candidate.doi_hints and work.doi and work.doi not in candidate.doi_hints:
-        return IdentityMatchLevel.DISTINCT
-    display = split_display_bibliography(candidate.display_title)
-    return compare_bibliographic_identity(
-        display.title,
-        display.author_text,
-        work.title,
-        work.authors,
-        shared_identifier=work.doi is not None and work.doi in candidate.doi_hints,
-    ).level
-
-
 class _OpenAlexIdentityIndex:
     """Apply historical-search equivalence rules to possible OpenAlex works."""
 
@@ -209,28 +195,11 @@ class _OpenAlexIdentityIndex:
         display = split_display_bibliography(candidate.display_title)
         matches = []
         for work in self.index.possible(display.title, display.author_text, candidate.doi_hints):
-            if _identity(candidate, work) is IdentityMatchLevel.EQUIVALENT:
+            if compare_candidate(candidate, work).level is IdentityMatchLevel.EQUIVALENT:
                 matches.append(work)
                 if len(matches) == limit:
                     break
         return matches
-
-
-def _signals(candidate: MergedCandidate) -> tuple[WorkTypeSignal, ...]:
-    display = split_display_bibliography(candidate.display_title)
-    explicit = tuple(
-        WorkTypeSignal(
-            "philpapers-title-label", kind, candidate.source_id, "explicit-bibliographic-label"
-        )
-        for kind, pattern in EXPLICIT_UNSUPPORTED_TITLE_HINTS
-        if pattern.search(display.title)
-    )
-    return explicit + tuple(
-        WorkTypeSignal(
-            "philpapers-rss-description", kind, candidate.source_id, "explicit-feed-label"
-        )
-        for kind in candidate.work_type_hints
-    )
 
 
 def _year(value: DateValue | None) -> int | None:
@@ -248,12 +217,7 @@ def _make_item(
     queried_at: datetime,
     supplementary: CrossrefWork | None = None,
 ) -> tuple[PaperSearchItem | None, str | None]:
-    signals = _signals(candidate)
-    for metadata in (work, supplementary):
-        if metadata is not None and metadata.work_type:
-            source = "openalex" if isinstance(metadata, OpenAlexWork) else "crossref"
-            record_id = metadata.openalex_id if isinstance(metadata, OpenAlexWork) else metadata.doi
-            signals += (WorkTypeSignal(source, metadata.work_type, record_id),)
+    signals = title_signals(candidate) + type_signals(candidate, work, supplementary)
     resolved = resolve_work_type(signals, default_type="unknown")
     display = split_display_bibliography(candidate.display_title)
     year = _year(work.publication_date) if work else None
@@ -388,7 +352,7 @@ def run_paper_search(
         raise ValueError("search time must include a timezone")
     if allow_development_fixture and feed_loader is load_philpapers_feed:
         raise ValueError("development taxonomy requires an injected offline feed loader")
-    taxonomy, profile = _load_runtime(
+    taxonomy, profile = load_runtime(
         config, now=now, allow_development_fixture=allow_development_fixture
     )
     selected_ids, groups = search_category_groups(config, taxonomy, profile, options.category_ids)
@@ -397,7 +361,7 @@ def run_paper_search(
     publisher_query = publisher_keywords(config, options.publisher_terms, category_ids=scope)
     # Read the configured membership feeds, including known exclusions, before
     # narrowing the candidates. A remote feed is not an exhaustive category set.
-    feeds = _load_all_feeds(
+    feeds = load_all_feeds(
         config,
         checked_at=now,
         loader=feed_loader,
@@ -529,7 +493,7 @@ def run_paper_search(
                 openalex.update((w.openalex_id, w) for w in found.values())
             except OpenAlexError as error:
                 failures.add("OpenAlex: DOI lookup failed; citation data may be missing")
-                openalex_blocked = _bibliographic_error_opens_circuit(error)
+                openalex_blocked = bibliographic_error_opens_circuit(error)
             if progress:
                 progress("doi_batch", min(offset + MAX_DOI_BATCH_SIZE, len(dois)), len(dois))
             if openalex_blocked:
@@ -555,7 +519,7 @@ def run_paper_search(
                     openalex.update((w.openalex_id, w) for w in found)
                 except OpenAlexError as error:
                     failures.add("OpenAlex: title lookup failed; citation data may be missing")
-                    openalex_blocked = _bibliographic_error_opens_circuit(error)
+                    openalex_blocked = bibliographic_error_opens_circuit(error)
                 if progress:
                     progress(
                         "title_batch", min(offset + MAX_TITLE_BATCH_SIZE, len(titles)), len(titles)
@@ -590,16 +554,9 @@ def run_paper_search(
                     )
                 ):
                     continue
-                if _identity(candidate, possible) is not IdentityMatchLevel.REVIEW_REQUIRED:
+                decision = compare_candidate(candidate, possible)
+                if decision.level is not IdentityMatchLevel.REVIEW_REQUIRED:
                     continue
-                decision = compare_bibliographic_identity(
-                    display.title,
-                    display.author_text,
-                    possible.title,
-                    possible.authors,
-                    shared_identifier=possible.doi is not None
-                    and possible.doi in candidate.doi_hints,
-                )
                 comparison = IdentityComparison(
                     source="OpenAlex",
                     record_id=possible.openalex_id,
@@ -696,7 +653,8 @@ def run_paper_search(
                             client=client,
                         )
                         if fallback is not None and (
-                            _identity(candidate, fallback) is not IdentityMatchLevel.EQUIVALENT
+                            compare_candidate(candidate, fallback).level
+                            is not IdentityMatchLevel.EQUIVALENT
                             or (work is not None and work.doi and fallback.doi != work.doi)
                         ):
                             stats["identity_unverified"] += 1
@@ -721,7 +679,8 @@ def run_paper_search(
                             continue
                         fallback = resolved if isinstance(resolved, CrossrefWork) else None
                         if fallback is not None and (
-                            _identity(candidate, fallback) is IdentityMatchLevel.DISTINCT
+                            compare_candidate(candidate, fallback).level
+                            is IdentityMatchLevel.DISTINCT
                             or (work is not None and work.doi and fallback.doi != work.doi)
                         ):
                             stats["identity_unverified"] += 1
@@ -733,7 +692,7 @@ def run_paper_search(
                             supplementary = fallback
                     except CrossrefError as error:
                         failures.add("Crossref: paper metadata lookup failed")
-                        crossref_blocked = _bibliographic_error_opens_circuit(error)
+                        crossref_blocked = bibliographic_error_opens_circuit(error)
             item, _ = _make_item(candidate, work, now, supplementary)
             if review is not None:
                 item = replace(
@@ -832,6 +791,7 @@ def run_paper_search(
     cnki_overlaps: tuple[CnkiOverlap, ...] = ()
     wanfang_scan: WanfangScan | None = None
     wanfang_discovery: WanfangDiscoveryScan | None = None
+    cnki_scan = None
     if config.cnki_space.enabled and not cnki_query_plan.terms:
         cnki_coverage = "本次 feed 范围内没有可用检索词，知网空间尚未检索。"
     elif config.cnki_space.enabled:
@@ -892,7 +852,7 @@ def run_paper_search(
             )
             # Keep structured review details aligned with the locally filtered
             # candidates shown to the user; the source scan itself is unchanged.
-            cnki_assessments, review_coverage = _cnki_review_assessments(
+            cnki_assessments, review_coverage = cnki_review_assessments(
                 config, replace(cnki_scan, records=cnki_candidates)
             )
             if review_coverage is not None:
@@ -962,6 +922,9 @@ def run_paper_search(
     publisher_papers = search_publisher_papers(
         config, publisher_query, year_from=options.year_from, year_to=options.year_to,
     )
+    stats.update(journal_stats(
+        publisher_papers, cnki_query_plan, cnki_scan, config.cnki_space.enabled,
+    ))
     return PaperSearchResult(
         queried_at=now,
         profile_id=config.profile_id,
@@ -1006,7 +969,7 @@ def run_paper_search(
 
 
 def _reject_explicit(candidate: MergedCandidate, stats: Counter) -> bool:
-    if any(s.source == "philpapers-title-label" for s in _signals(candidate)):
+    if title_signals(candidate):
         stats["unsupported_type"] += 1
         return True
     return False

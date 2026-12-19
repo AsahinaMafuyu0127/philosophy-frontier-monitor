@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+import philosophy_frontier_monitor.feed_runtime as feed_runtime
 from philosophy_frontier_monitor import pipeline
 from philosophy_frontier_monitor.bibliographic_cache import BibliographicCache
 from philosophy_frontier_monitor.cli import (
@@ -534,10 +535,10 @@ def test_default_feed_loading_reuses_one_philpapers_connection_pool(monkeypatch)
         )
 
     monkeypatch.setattr(pipeline.httpx, "Client", client_factory)
-    monkeypatch.setattr(pipeline, "discover_feed_request", discover)
-    monkeypatch.setattr(pipeline, "fetch_feed", fetch)
+    monkeypatch.setattr(feed_runtime, "discover_feed_request", discover)
+    monkeypatch.setattr(feed_runtime, "fetch_feed", fetch)
 
-    snapshots = pipeline._load_all_feeds(
+    snapshots = pipeline.load_all_feeds(
         config,
         checked_at=REQUEST_TIME,
         loader=pipeline.load_philpapers_feed,
@@ -569,7 +570,7 @@ def test_direct_official_rss_skips_challenged_category_page(monkeypatch):
         )
 
     monkeypatch.setattr(
-        pipeline,
+        feed_runtime,
         "discover_feed_request",
         lambda *_args, **_kwargs: pytest.fail("category page must not be requested"),
     )
