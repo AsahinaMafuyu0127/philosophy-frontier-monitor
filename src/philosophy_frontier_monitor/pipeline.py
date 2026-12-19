@@ -15,46 +15,49 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
-from email.utils import parsedate_to_datetime
-from html import unescape
 from pathlib import Path
-from urllib.parse import unquote, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from .bibliographic_cache import BibliographicCache, BibliographicCacheStats
 from .bibliographic_index import OpenAlexIdentityIndex
-from .cnki_dates import enrich_cnki_scan_with_dates as _cnki_scan_with_dates
-from .cnki_review import (
-    BibliographicPeer,
-    CnkiAssessment,
-    CnkiOverlap,
-    CnkiReviewError,
-    assess_cnki_overlaps,
-    assess_cnki_records,
-    load_reviewed_evidence,
-)
 from .config import (
-    ChineseQueryPlan,
     ConfirmedCategoryConfig,
     FeedConfig,
     WatchlistConfig,
-    plan_chinese_queries,
+)
+from .evidence import compare_candidate, title_signals, type_signals
+from .feed_runtime import (
+    FEED_YEAR_HINT,
+    SOURCE_NAME,
+    FeedLoader,
+    FeedSnapshot,
+    MergedCandidate,
+    PipelineError,
+    ProgressReporter,
+    bibliographic_error_opens_circuit,
+    candidate_hash,
+    load_all_feeds,
+    load_philpapers_feed,
+    load_runtime,
+    merge_feed_snapshots,
 )
 from .freshness import assess_freshness
-from .http_retry import BoundedRequestError
 from .identity import (
     IdentityComparison,
     IdentityMatchLevel,
     IdentityReviewRequired,
-    compare_bibliographic_identity,
 )
 from .identity_reviews import (
     ReviewedIdentity,
     identity_evidence_fingerprint,
     resolve_identity_review,
 )
+from .journal_evidence import (
+    official_issues_first_reviewed_in_window,
+)
+from .journal_window import collect_journal_window
 from .matching import match_work
 from .models import (
     CategoryAssignment,
@@ -62,32 +65,25 @@ from .models import (
     DatePrecision,
     DateValue,
     FreshnessStatus,
-    InferenceRelation,
     InterestProfile,
-    MappingSource,
     MatchDecision,
     MatchRecord,
     Notification,
-    ProposalStatus,
-    ProposedCategory,
-    SelectedCategory,
     TaxonomySnapshot,
     WorkRecord,
     WorkTypeEvidence,
     WorkTypeStatus,
 )
-from .normalize import normalize_doi, normalize_title
-from .official_journals import list_issues
-from .publisher_search import publisher_keywords, search_publisher_papers
+from .normalize import normalize_title
+from .publisher_search import publisher_keywords
 from .report import (
     HUMAN_REVIEW_REASON_CODES,
-    HumanReviewItem,
-    SourceCoverage,
     render_on_demand_report,
     render_weekly_report,
     unresolved_workload_counts,
 )
-from .sources.cnki_space import CnkiIssue, CnkiRecord, CnkiScan, scan_cnki_space
+from .report_facts import HumanReviewItem, SourceCoverage
+from .sources.cnki_space import CnkiScan, scan_cnki_space
 from .sources.crossref import DEFAULT_USER_AGENT as CROSSREF_USER_AGENT
 from .sources.crossref import CrossrefError, CrossrefWork
 from .sources.crossref import find_exact_work as find_crossref_work
@@ -116,21 +112,11 @@ from .sources.philarchive_oai import (
     record_key as source_record_key,
 )
 from .sources.philpapers_rss import (
-    DEFAULT_USER_AGENT as PHILPAPERS_USER_AGENT,
-)
-from .sources.philpapers_rss import (
-    FeedEntry,
-    direct_feed_request,
-    discover_feed_request,
-    fetch_feed,
-    parse_feed,
     split_display_bibliography,
 )
 from .sources.wanfang import (
     WanfangDiscoveryScan,
-    WanfangRecord,
     WanfangScan,
-    publication_month,
     scan_wanfang_cnki,
     scan_wanfang_discovery,
 )
@@ -144,7 +130,7 @@ from .state import (
     StoredProfileFeed,
     UnresolvedUpdate,
 )
-from .taxonomy import expand_selected_categories, load_taxonomy, require_production_taxonomy
+from .taxonomy import load_taxonomy, require_production_taxonomy
 from .work_type_reviews import (
     ReviewedWorkType,
     apply_work_type_review,
@@ -152,45 +138,13 @@ from .work_type_reviews import (
 )
 from .work_types import (
     WorkTypeResolution,
-    WorkTypeSignal,
     resolve_work_type,
     resolve_work_type_evidence,
 )
 
-SOURCE_NAME = "philpapers-rss"
 NOTIFICATION_TYPE = "weekly_new_papers"
-PIPELINE_VERSION = "0.6.2"
+PIPELINE_VERSION = "0.7.0"
 MATCHING_RULE_VERSION = "set_intersection_v1"
-RECORD_PATH = re.compile(r"/rec/(?!\.{1,2}/?$)[A-Za-z0-9._~-]+/?")
-FEED_YEAR_HINT = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-FEED_DOI_HINT = re.compile(r"https?://(?:dx\.)?doi\.org/[^\s\"'<>?&]+", re.IGNORECASE)
-FEED_WORK_TYPE_HINTS = (
-    ("author-accepted-manuscript", re.compile(r"\bauthor(?:'s)? accepted manuscript\b", re.I)),
-    ("working-paper", re.compile(r"\bworking[ -]paper\b", re.I)),
-    ("submitted-manuscript", re.compile(r"\b(?:submitted|unpublished) manuscript\b", re.I)),
-    ("preprint", re.compile(r"\bpre[ -]?print\b", re.I)),
-    ("manuscript", re.compile(r"\bmanuscript\b", re.I)),
-    ("forthcoming-article", re.compile(r"\b(?:forthcoming|to appear)\b", re.I)),
-)
-EXPLICIT_UNSUPPORTED_TITLE_HINTS = (
-    (
-        "book-review",
-        re.compile(
-            r"""
-            ^\s*[\[(]?\s*(?:
-                (?:book\s+)?reviews?(?:\s+essay)?(?:\s+of\b|\s*:)
-                |rezension(?:\s+(?:zu|von)\b|\s*:)
-                |compte\s+rendu(?:\s+de\b|\s*:)
-                |reseña(?:\s+de\b|\s*:)
-                |recensione(?:\s+di\b|\s*:)
-                |resenha(?:\s+de\b|\s*:)
-                |书评\s*[:：]
-            )
-            """,
-            re.I | re.X,
-        ),
-    ),
-)
 MAX_ON_DEMAND_CANDIDATES = 1000
 MAX_ON_DEMAND_FALLBACK_CANDIDATES = 300
 EARLY_WORK_TYPE_MARKERS = (
@@ -213,40 +167,6 @@ WORK_TYPE_FAILURE_DETAILS = {
         "it was withheld until the vocabulary is reviewed.",
     ),
 }
-
-
-class PipelineError(RuntimeError):
-    """Raised when a run cannot safely claim complete coverage."""
-
-
-@dataclass(frozen=True, slots=True)
-class FeedSnapshot:
-    feed_key: str
-    category_id: str
-    category_url: str
-    checked_at: datetime
-    content_hash: str
-    entries: tuple[FeedEntry, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class MergedCandidate:
-    source: str
-    source_id: str
-    display_title: str
-    stable_url: str
-    category_ids: frozenset[str]
-    observed_at: datetime
-    raw_hash: str
-    feed_dates: tuple[datetime, ...] = ()
-    feed_year_hints: tuple[int, ...] = ()
-    doi_hints: tuple[str, ...] = ()
-    work_type_hints: tuple[str, ...] = ()
-    oai_datestamps: tuple[datetime, ...] = ()
-    oai_year_hints: tuple[int, ...] = ()
-    oai_record_ids: tuple[str, ...] = ()
-    oai_work_type_hints: tuple[str, ...] = ()
-    type_review: ReviewedWorkType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,7 +248,6 @@ class CatchUpError(PipelineError):
         self.profile_snapshot_registered = profile_snapshot_registered
 
 
-FeedLoader = Callable[[FeedConfig, datetime], FeedSnapshot]
 CandidateResolver = Callable[
     [MergedCandidate, TaxonomySnapshot, WatchlistConfig, datetime, datetime, datetime],
     ResolutionResult,
@@ -341,7 +260,6 @@ BatchTitleResolver = Callable[
     [tuple[str, ...], WatchlistConfig, datetime],
     tuple[OpenAlexWork, ...],
 ]
-ProgressReporter = Callable[[str, int, int], None]
 ReportWriter = Callable[[Path, str, str], Path]
 OAIWindowLoader = Callable[[datetime, datetime, str], OAIWindowSnapshot]
 
@@ -454,108 +372,6 @@ def plan_weekly_catch_up(
         missing_windows=missing,
         status="pending_catch_up" if missing else "up_to_date",
     )
-
-
-def _load_runtime(
-    config: WatchlistConfig,
-    *,
-    now: datetime,
-    allow_development_fixture: bool,
-) -> tuple[TaxonomySnapshot, InterestProfile]:
-    snapshot = load_taxonomy(config.taxonomy_path)
-    if (snapshot.fixture or not snapshot.complete) and not (
-        allow_development_fixture and config.allow_fixture_for_dry_run
-    ):
-        require_production_taxonomy(snapshot)
-
-    selected: list[SelectedCategory] = []
-    expansion_flags: dict[str, bool] = {}
-    for configured in config.confirmed_categories:
-        category = snapshot.categories.get(configured.category_id)
-        if category is None or not category.active:
-            raise PipelineError(
-                f"configured category is missing or inactive: {configured.category_id}"
-            )
-        if category.category_name != configured.category_name:
-            raise PipelineError(
-                "configured category name does not match taxonomy: "
-                f"{configured.category_id} is {category.category_name!r}, "
-                f"not {configured.category_name!r}"
-            )
-        expansion_flags[configured.category_id] = configured.include_descendants
-        selected.append(
-            SelectedCategory(
-                category_id=configured.category_id,
-                category_name=configured.category_name,
-                mapping_source=MappingSource.USER_SELECTED,
-                evidence="用户已确认的 watchlist 分类",
-                original_fragment=configured.category_name,
-                include_descendants=configured.include_descendants,
-            )
-        )
-
-    for category_id in config.excluded_category_ids:
-        category = snapshot.categories.get(category_id)
-        if category is None or not category.active:
-            raise PipelineError(f"excluded category is missing or inactive: {category_id}")
-
-    proposed: list[ProposedCategory] = []
-    for configured in config.proposed_categories:
-        category = snapshot.categories.get(configured.category_id)
-        if category is None or not category.active:
-            raise PipelineError(
-                f"proposed category is missing or inactive: {configured.category_id}"
-            )
-        if category.category_name != configured.category_name:
-            raise PipelineError(
-                "proposed category name does not match taxonomy: "
-                f"{configured.category_id} is {category.category_name!r}, "
-                f"not {configured.category_name!r}"
-            )
-        proposed.append(
-            ProposedCategory(
-                category_id=configured.category_id,
-                category_name=configured.category_name,
-                relation=InferenceRelation(configured.relation),
-                rationale=configured.rationale,
-                evidence_sources=configured.evidence_sources,
-                breadth_note=configured.breadth_note,
-                status=ProposalStatus(configured.status),
-            )
-        )
-
-    expanded_ids = expand_selected_categories(snapshot, expansion_flags)
-    configured_feed_ids = {feed.category_id for feed in config.feeds}
-    missing_feeds = expanded_ids.difference(configured_feed_ids)
-    extra_feeds = configured_feed_ids.difference(expanded_ids)
-    if missing_feeds or extra_feeds:
-        raise PipelineError(
-            "feed categories must exactly cover the expanded interest set; "
-            f"missing={sorted(missing_feeds)}, extra={sorted(extra_feeds)}"
-        )
-
-    for feed in config.feeds:
-        category = snapshot.categories[feed.category_id]
-        if category.category_name != feed.category_name:
-            raise PipelineError(
-                f"feed category name mismatch for {feed.category_id}: "
-                f"{feed.category_name!r} != {category.category_name!r}"
-            )
-
-    profile = InterestProfile(
-        profile_id=config.profile_id,
-        version=config.profile_version,
-        created_at=now,
-        effective_from=config.profile_effective_from or now,
-        original_text=config.original_text,
-        taxonomy_snapshot_id=snapshot.snapshot_id,
-        selected_categories=tuple(selected),
-        expanded_category_ids=expanded_ids,
-        excluded_category_ids=config.excluded_category_ids,
-        proposed_categories=tuple(proposed),
-        inference_mode=config.inference_mode,
-    )
-    return snapshot, profile
 
 
 def _profile_state_snapshot(
@@ -694,188 +510,6 @@ def _taxonomy_path_for_profile(
     if historical.snapshot_id != required_snapshot_id:
         raise PipelineError("retained taxonomy filename and verified snapshot ID do not agree")
     return candidate
-
-
-def load_philpapers_feed(
-    feed: FeedConfig,
-    checked_at: datetime,
-    *,
-    client: httpx.Client | None = None,
-) -> FeedSnapshot:
-    request = (
-        direct_feed_request(feed.url, feed.category_id, feed.official_rss_url)
-        if feed.official_rss_url is not None
-        else discover_feed_request(feed.url, client=client)
-    )
-    if request.category_id != feed.category_id:
-        raise PipelineError(
-            f"PhilPapers page {feed.url} resolved to cId={request.category_id}, "
-            f"expected {feed.category_id}"
-        )
-    xml_text = fetch_feed(request, client=client)
-    return FeedSnapshot(
-        feed_key=feed.feed_key,
-        category_id=feed.category_id,
-        category_url=feed.url,
-        checked_at=checked_at,
-        content_hash="sha256:" + hashlib.sha256(xml_text.encode("utf-8")).hexdigest(),
-        entries=parse_feed(xml_text),
-    )
-
-
-def _canonical_record_url(value: str) -> str:
-    parsed = urlparse(value.strip())
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in {"philpapers.org", "www.philpapers.org"}
-        or RECORD_PATH.fullmatch(parsed.path) is None
-    ):
-        raise PipelineError("feed entry does not contain an allowed PhilPapers /rec/ URL")
-    path = parsed.path.rstrip("/")
-    return urlunparse(("https", "philpapers.org", path, "", "", ""))
-
-
-def _candidate_hash(
-    source_id: str,
-    display_title: str,
-    category_ids: frozenset[str],
-) -> str:
-    value = "\x1f".join((source_id, display_title, *sorted(category_ids)))
-    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def _parse_feed_date(value: str | None) -> datetime | None:
-    """Parse a feed timestamp only for bounded candidate selection.
-
-    This timestamp is never accepted as proof of publication newness.  A
-    selected candidate must still be resolved against Crossref/OpenAlex.
-    """
-
-    if value is None or not value.strip():
-        return None
-    try:
-        parsed = parsedate_to_datetime(value.strip())
-    except (TypeError, ValueError, OverflowError):
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(UTC)
-
-
-def _parse_feed_year_hint(description: str | None) -> int | None:
-    """Extract one bibliography year without retaining or exposing description text."""
-
-    if description is None:
-        return None
-    match = FEED_YEAR_HINT.search(description[:512])
-    return int(match.group()) if match is not None else None
-
-
-def _parse_feed_doi_hint(description: str | None) -> str | None:
-    """Extract a validated DOI URL without retaining remote description text."""
-
-    if description is None:
-        return None
-    decoded = unquote(unescape(description[:4096]))
-    match = FEED_DOI_HINT.search(decoded)
-    if match is None:
-        return None
-    return normalize_doi(match.group())
-
-
-def _parse_feed_work_type_hint(description: str | None) -> str | None:
-    """Extract only an explicit early-work status from the bibliography prefix."""
-
-    if description is None:
-        return None
-    prefix = unescape(description[:512])
-    for work_type, pattern in FEED_WORK_TYPE_HINTS:
-        if pattern.search(prefix):
-            return work_type
-    return None
-
-
-def merge_feed_snapshots(snapshots: tuple[FeedSnapshot, ...]) -> tuple[MergedCandidate, ...]:
-    """Merge the same PhilPapers record across category feeds."""
-
-    merged: dict[str, MergedCandidate] = {}
-    for snapshot in snapshots:
-        for entry in snapshot.entries:
-            source_id = _canonical_record_url(entry.link)
-            current = merged.get(source_id)
-            if current is None:
-                feed_date = _parse_feed_date(entry.published_text)
-                year_hint = _parse_feed_year_hint(entry.description)
-                doi_hint = _parse_feed_doi_hint(entry.description)
-                work_type_hint = _parse_feed_work_type_hint(entry.description)
-                merged[source_id] = MergedCandidate(
-                    source=SOURCE_NAME,
-                    source_id=source_id,
-                    display_title=entry.title,
-                    stable_url=source_id,
-                    category_ids=frozenset({snapshot.category_id}),
-                    observed_at=snapshot.checked_at,
-                    raw_hash="",
-                    feed_dates=(feed_date,) if feed_date is not None else (),
-                    feed_year_hints=(year_hint,) if year_hint is not None else (),
-                    doi_hints=(doi_hint,) if doi_hint is not None else (),
-                    work_type_hints=(work_type_hint,) if work_type_hint is not None else (),
-                )
-                continue
-            if normalize_title(current.display_title) != normalize_title(entry.title):
-                raise PipelineError(f"conflicting titles for PhilPapers record {source_id}")
-            feed_date = _parse_feed_date(entry.published_text)
-            year_hint = _parse_feed_year_hint(entry.description)
-            doi_hint = _parse_feed_doi_hint(entry.description)
-            work_type_hint = _parse_feed_work_type_hint(entry.description)
-            merged[source_id] = replace(
-                current,
-                category_ids=current.category_ids.union({snapshot.category_id}),
-                observed_at=max(current.observed_at, snapshot.checked_at),
-                feed_dates=tuple(
-                    sorted(
-                        set(current.feed_dates).union(
-                            {feed_date} if feed_date is not None else set()
-                        )
-                    )
-                ),
-                feed_year_hints=tuple(
-                    sorted(
-                        set(current.feed_year_hints).union(
-                            {year_hint} if year_hint is not None else set()
-                        )
-                    )
-                ),
-                doi_hints=tuple(
-                    sorted(
-                        set(current.doi_hints).union({doi_hint} if doi_hint is not None else set())
-                    )
-                ),
-                work_type_hints=tuple(
-                    sorted(
-                        set(current.work_type_hints).union(
-                            {work_type_hint} if work_type_hint is not None else set()
-                        )
-                    )
-                ),
-            )
-
-    completed = []
-    for candidate in merged.values():
-        completed.append(
-            replace(
-                candidate,
-                raw_hash=_candidate_hash(
-                    candidate.source_id,
-                    candidate.display_title,
-                    candidate.category_ids,
-                ),
-            )
-        )
-    return tuple(sorted(completed, key=lambda item: item.source_id))
 
 
 def load_philarchive_oai_window(
@@ -1098,41 +732,9 @@ def _work_type_resolution(
     openalex: OpenAlexWork | None = None,
     default_type: str = "article",
 ) -> WorkTypeResolution:
-    signals = [
-        WorkTypeSignal(
-            source="philpapers-rss-description",
-            raw_type=hint,
-            source_record_id=candidate.source_id,
-            method="explicit-feed-label",
-        )
-        for hint in candidate.work_type_hints
-    ]
-    signals.extend(
-        WorkTypeSignal(
-            source="philarchive-oai",
-            raw_type=hint,
-            source_record_id=(candidate.oai_record_ids[0] if candidate.oai_record_ids else None),
-            method="structured-oai-dc-type",
-        )
-        for hint in candidate.oai_work_type_hints
+    resolved = resolve_work_type(
+        type_signals(candidate, crossref, openalex), default_type=default_type,
     )
-    if crossref is not None and crossref.work_type:
-        signals.append(
-            WorkTypeSignal(
-                source="crossref",
-                raw_type=crossref.work_type,
-                source_record_id=crossref.doi,
-            )
-        )
-    if openalex is not None and openalex.work_type:
-        signals.append(
-            WorkTypeSignal(
-                source="openalex",
-                raw_type=openalex.work_type,
-                source_record_id=openalex.openalex_id,
-            )
-        )
-    resolved = resolve_work_type(tuple(signals), default_type=default_type)
     return apply_work_type_review(
         resolved,
         candidate.type_review,
@@ -1336,26 +938,10 @@ def _resolve_explicit_unsupported_work(
     """Resolve an explicitly labelled unsupported bibliographic form locally."""
 
     display = split_display_bibliography(candidate.display_title)
-    work_type = next(
-        (
-            candidate_type
-            for candidate_type, pattern in EXPLICIT_UNSUPPORTED_TITLE_HINTS
-            if pattern.search(display.title)
-        ),
-        None,
-    )
-    if work_type is None:
+    explicit = title_signals(candidate)
+    if not explicit:
         return None
-    type_resolution = resolve_work_type(
-        (
-            WorkTypeSignal(
-                source="philpapers-title-label",
-                raw_type=work_type,
-                source_record_id=candidate.source_id,
-                method="explicit-bibliographic-label",
-            ),
-        )
-    )
+    type_resolution = resolve_work_type(explicit)
     availability_date = DateValue(
         min(candidate.feed_dates) if candidate.feed_dates else candidate.observed_at,
         DatePrecision.SECOND,
@@ -1460,13 +1046,6 @@ def _enrich_native_arrival(
     )
 
 
-def _bibliographic_error_opens_circuit(error: Exception) -> bool:
-    """Keep candidate-specific permanent HTTP failures from disabling a source."""
-
-    cause = error.__cause__
-    return not (isinstance(cause, BoundedRequestError) and cause.failure_kind == "permanent_http")
-
-
 def resolve_bibliography(
     candidate: MergedCandidate,
     snapshot: TaxonomySnapshot,
@@ -1538,7 +1117,7 @@ def resolve_bibliography(
         except CrossrefError as error:
             detail = str(error)
             lookup_failures.append(detail)
-            opens_circuit = _bibliographic_error_opens_circuit(error)
+            opens_circuit = bibliographic_error_opens_circuit(error)
             if unavailable_sources is not None and opens_circuit:
                 unavailable_sources.setdefault("crossref", detail)
             if source_failures is not None:
@@ -1601,7 +1180,7 @@ def resolve_bibliography(
             except OpenAlexError as error:
                 detail = str(error)
                 lookup_failures.append(detail)
-                opens_circuit = _bibliographic_error_opens_circuit(error)
+                opens_circuit = bibliographic_error_opens_circuit(error)
                 if unavailable_sources is not None and opens_circuit:
                     unavailable_sources.setdefault("openalex", detail)
                 if source_failures is not None:
@@ -1794,22 +1373,6 @@ def load_openalex_title_batch(
     return find_openalex_works_by_titles(titles, mailto=config.openalex_mailto, client=client)
 
 
-def _candidate_matches_openalex(
-    candidate: MergedCandidate,
-    openalex: OpenAlexWork,
-) -> bool:
-    display = split_display_bibliography(candidate.display_title)
-    shared_identifier = openalex.doi is not None and openalex.doi in candidate.doi_hints
-    decision = compare_bibliographic_identity(
-        display.title,
-        display.author_text,
-        openalex.title,
-        openalex.authors,
-        shared_identifier=shared_identifier,
-    )
-    return decision.level is IdentityMatchLevel.EQUIVALENT
-
-
 def _resolve_batched_openalex(
     candidate: MergedCandidate,
     openalex: OpenAlexWork,
@@ -1820,7 +1383,7 @@ def _resolve_batched_openalex(
 ) -> ResolutionResult | None:
     """Resolve a high-confidence equivalent work without making OpenAlex mandatory."""
 
-    if not _candidate_matches_openalex(candidate, openalex):
+    if compare_candidate(candidate, openalex).level is not IdentityMatchLevel.EQUIVALENT:
         return None
     type_resolution = _work_type_resolution(candidate, openalex=openalex)
     type_failure = _work_type_resolution_failure(
@@ -1996,58 +1559,6 @@ def write_report_atomic(directory: Path, filename: str, content: str) -> Path:
     return target.resolve()
 
 
-def _load_all_feeds(
-    config: WatchlistConfig,
-    *,
-    checked_at: datetime,
-    loader: FeedLoader,
-    feeds: tuple[FeedConfig, ...] | None = None,
-    progress: Callable[[int, int], None] | None = None,
-) -> tuple[FeedSnapshot, ...]:
-    selected_feeds = config.feeds if feeds is None else feeds
-    loaded_snapshots: list[FeedSnapshot] = []
-    total = len(selected_feeds)
-
-    def load_selected(active_loader: FeedLoader) -> None:
-        for index, feed in enumerate(selected_feeds, start=1):
-            loaded_snapshots.append(active_loader(feed, checked_at))
-            if progress is not None:
-                progress(index, total)
-
-    if loader is load_philpapers_feed:
-        # Reuse one connection pool for page discovery, feed generation, and
-        # all configured categories. This changes transport cost, not evidence.
-        with httpx.Client(
-            headers={"User-Agent": PHILPAPERS_USER_AGENT},
-            follow_redirects=True,
-            timeout=30,
-        ) as client:
-            load_selected(
-                lambda feed, observed_at: load_philpapers_feed(
-                    feed,
-                    observed_at,
-                    client=client,
-                )
-            )
-    else:
-        load_selected(loader)
-    snapshots = tuple(loaded_snapshots)
-    expected_keys = {feed.feed_key for feed in selected_feeds}
-    actual_keys = {snapshot.feed_key for snapshot in snapshots}
-    if actual_keys != expected_keys:
-        raise PipelineError("feed loader did not return exactly the configured feeds")
-    snapshots_by_key = {snapshot.feed_key: snapshot for snapshot in snapshots}
-    for feed in selected_feeds:
-        loaded = snapshots_by_key[feed.feed_key]
-        if (
-            loaded.category_id != feed.category_id
-            or loaded.category_url != feed.url
-            or loaded.checked_at.tzinfo is None
-        ):
-            raise PipelineError(f"feed loader returned inconsistent metadata for {feed.feed_key}")
-    return snapshots
-
-
 def establish_baseline(
     config: WatchlistConfig,
     state: StateStore,
@@ -2061,7 +1572,7 @@ def establish_baseline(
     completed_at = now or datetime.now(UTC)
     if completed_at.tzinfo is None:
         raise PipelineError("baseline time must be timezone-aware")
-    taxonomy, profile = _load_runtime(
+    taxonomy, profile = load_runtime(
         config,
         now=completed_at,
         allow_development_fixture=allow_development_fixture,
@@ -2073,7 +1584,7 @@ def establish_baseline(
         raise PipelineError("baseline already exists for every configured feed")
     missing_feeds = tuple(feed for feed in config.feeds if feed.feed_key in missing_keys)
 
-    snapshots = _load_all_feeds(
+    snapshots = load_all_feeds(
         config,
         checked_at=completed_at,
         loader=feed_loader,
@@ -2108,7 +1619,7 @@ def _retry_candidate(
         stable_url=record.stable_url,
         category_ids=record.category_ids,
         observed_at=observed_at,
-        raw_hash=_candidate_hash(record.source_id, record.display_title, record.category_ids),
+        raw_hash=candidate_hash(record.source_id, record.display_title, record.category_ids),
     )
 
 
@@ -2129,347 +1640,6 @@ def on_demand_window(
     local_end = now.astimezone(config.timezone)
     local_start = local_end - timedelta(days=lookback_days)
     return local_start.astimezone(UTC), local_end.astimezone(UTC)
-
-
-def _load_cnki_issues(
-    config: WatchlistConfig,
-    *,
-    window_start: datetime,
-    window_end: datetime,
-    checked_at: datetime,
-    loader: Callable[..., CnkiScan],
-    query_plan: ChineseQueryPlan | None = None,
-) -> CnkiScan | None:
-    if not config.cnki_space.enabled:
-        return None
-    first_year = window_start.astimezone(config.timezone).year
-    last_year = (window_end - timedelta(microseconds=1)).astimezone(config.timezone).year
-    years = tuple(range(first_year, last_year + 1))
-    return _scan_cnki(
-        config, query_plan or plan_chinese_queries(config),
-        years=years, checked_at=checked_at, loader=loader,
-    )
-
-
-def _scan_cnki(
-    config: WatchlistConfig,
-    query_plan: ChineseQueryPlan,
-    *,
-    years: tuple[int | None, ...],
-    checked_at: datetime,
-    loader: Callable[..., CnkiScan],
-) -> CnkiScan:
-    if not query_plan.terms:
-        return CnkiScan((), (), checked_at, "failed", 0, 0, (), ("no_usable_feed_terms",))
-    try:
-        return loader(
-            query_plan.terms,
-            years=years,
-            max_pages=config.cnki_space.max_pages,
-            checked_at=checked_at,
-        )
-    except Exception as error:  # Optional source must not abort PhilPapers.
-        return CnkiScan(
-            issues=(),
-            records=(),
-            checked_at=checked_at,
-            status="failed",
-            requested_pages=0,
-            result_pages=0,
-            incomplete_queries=(),
-            failures=(f"adapter:{type(error).__name__}",),
-        )
-
-
-def _cnki_coverage(
-    scan: CnkiScan,
-    *,
-    recent_issues: tuple[CnkiIssue, ...] | None = None,
-    missing_month: int = 0,
-    outside_window: int = 0,
-    weekly: bool = False,
-    previously_seen: int = 0,
-    query_plan: ChineseQueryPlan,
-) -> SourceCoverage:
-    recent_detail = (
-        f"{'周报' if weekly else '即时'}窗口显示 {len(recent_issues)} 项；"
-        f"缺少明确月份或日期冲突 {missing_month} 项；"
-        f"月份在窗口外 {outside_window} 项；先前已列 {previously_seen} 项。"
-        if recent_issues is not None
-        else ""
-    )
-    recent_detail_en = (
-        f"{'Weekly' if weekly else 'On-demand'} window shows {len(recent_issues)} issues; "
-        f"{missing_month} lack an explicit month or have conflicting dates and "
-        f"{outside_window} fall outside the window; {previously_seen} were already listed. "
-        if recent_issues is not None
-        else ""
-    )
-    return SourceCoverage(
-        source="cnki-space-issues",
-        status=scan.status,
-        checked_at=scan.checked_at,
-        detail=(
-            f"有限题录检索：完成 {scan.result_pages}/{scan.requested_pages} 页；"
-            f"期次线索 {len(scan.issues)}；截断 {len(scan.incomplete_queries)} 项；"
-            f"失败 {len(scan.failures)} 项。{recent_detail}"
-            f"检索词计划覆盖 {query_plan.planned_feeds}/{query_plan.selected_feeds} 个 feed，"
-            f"其中 {query_plan.public_label_fallbacks} 个使用公开分类原名。"
-            f"预算外检索词 {query_plan.terms_outside_budget} 项。未验证知网全库覆盖。"
-        ),
-        detail_en=(
-            f"bounded metadata search: {scan.result_pages}/{scan.requested_pages} pages; "
-            f"{len(scan.issues)} issue leads; {len(scan.incomplete_queries)} truncated scopes; "
-            f"{len(scan.failures)} failed scopes. {recent_detail_en}"
-            f"The query plan covers {query_plan.planned_feeds}/{query_plan.selected_feeds} feeds. "
-            f"{query_plan.public_label_fallbacks} use the public category label. "
-            f"{query_plan.terms_outside_budget} queries are outside the budget. "
-            "Full CNKI coverage is unverified."
-        ),
-    )
-
-
-def _cnki_issues_in_window(
-    issues: tuple[CnkiIssue, ...],
-    *,
-    window_start: datetime,
-    window_end: datetime,
-    timezone,
-) -> tuple[tuple[CnkiIssue, ...], int, int]:
-    """Keep only explicitly month-labelled issues overlapping the local window.
-
-    Month precision cannot prove that an individual article first appeared on a
-    particular day. An issue number alone supplies no month evidence.
-    """
-
-    selected: list[CnkiIssue] = []
-    missing_month = 0
-    outside_window = 0
-    local_start = window_start.astimezone(timezone)
-    local_end = window_end.astimezone(timezone)
-    for issue in issues:
-        month = issue.label_month
-        if month is None or issue.date_conflict:
-            missing_month += 1
-            continue
-        month_start = datetime(issue.year, month, 1, tzinfo=timezone)
-        if month == 12:
-            next_month = datetime(issue.year + 1, 1, 1, tzinfo=timezone)
-        else:
-            next_month = datetime(issue.year, month + 1, 1, tzinfo=timezone)
-        if month_start < local_end and next_month > local_start:
-            selected.append(issue)
-        else:
-            outside_window += 1
-    return tuple(selected), missing_month, outside_window
-
-
-def _official_issues_first_reviewed_in_window(
-    config: WatchlistConfig,
-    window_start: datetime,
-    window_end: datetime,
-):
-    """Report a reviewed publisher issue once, in its first local review window.
-
-    Review time is an observation event, never a claim about publication time.
-    Issue months remain separate evidence for article/date filtering elsewhere.
-    """
-    db_path = config.storage.state_database.parent / "official-journals.sqlite3"
-    all_reviewed = list_issues(db_path, reviewed_only=True)
-    first_review_by_issue = {}
-    for issue in all_reviewed:
-        key = issue.journal_id, issue.year, issue.issue
-        reviewed_at = datetime.fromisoformat(issue.reviewed_at or issue.observed_at)
-        previous = first_review_by_issue.get(key)
-        if previous is None or reviewed_at < previous[0]:
-            first_review_by_issue[key] = reviewed_at, issue
-    selected = [
-        (reviewed_at, issue)
-        for reviewed_at, issue in first_review_by_issue.values()
-        if window_start <= reviewed_at < window_end
-    ]
-    selected.sort(key=lambda item: (item[0], item[1].journal_id), reverse=True)
-    return tuple(issue for _, issue in selected)
-
-
-def _wanfang_records_in_window(
-    records: tuple[WanfangRecord, ...], *, window_start: datetime, window_end: datetime, timezone
-) -> tuple[tuple[WanfangRecord, ...], int, int]:
-    selected: list[WanfangRecord] = []
-    missing_month = outside_window = 0
-    local_start = window_start.astimezone(timezone)
-    local_end = window_end.astimezone(timezone)
-    for record in records:
-        labelled = publication_month(record)
-        if labelled is None:
-            missing_month += 1
-            continue
-        year, month = labelled
-        month_start = datetime(year, month, 1, tzinfo=timezone)
-        next_month = (
-            datetime(year + 1, 1, 1, tzinfo=timezone)
-            if month == 12
-            else datetime(year, month + 1, 1, tzinfo=timezone)
-        )
-        if month_start < local_end and next_month > local_start:
-            selected.append(record)
-        else:
-            outside_window += 1
-    return tuple(selected), missing_month, outside_window
-
-
-def _load_wanfang_discovery(
-    config: WatchlistConfig,
-    *,
-    window_start: datetime | None,
-    window_end: datetime | None,
-    checked_at: datetime,
-    loader: Callable[..., WanfangDiscoveryScan],
-    query_plan: ChineseQueryPlan,
-) -> WanfangDiscoveryScan | None:
-    if not config.wanfang.discover:
-        return None
-    years: tuple[int | None, ...] = (None,)
-    if window_start is not None and window_end is not None:
-        first_year = window_start.astimezone(config.timezone).year
-        last_year = (window_end - timedelta(microseconds=1)).astimezone(config.timezone).year
-        years = tuple(range(first_year, last_year + 1))
-    try:
-        return loader(
-            query_plan.terms,
-            years=years,
-            max_terms=config.wanfang.max_discovery_terms,
-            max_pages=config.wanfang.max_discovery_pages,
-            checked_at=checked_at,
-            key_file=config.wanfang.key_file,
-        )
-    except Exception as error:
-        return WanfangDiscoveryScan(
-            (), checked_at, "failed", 0, 0, 0, (f"adapter:{type(error).__name__}",)
-        )
-
-
-def _wanfang_discovery_coverage(
-    scan: WanfangDiscoveryScan,
-    *,
-    displayed: int,
-    missing_month: int,
-    outside_window: int,
-    previously_seen: int = 0,
-) -> SourceCoverage:
-    return SourceCoverage(
-        source="wanfang-discovery",
-        status=scan.status,
-        checked_at=scan.checked_at,
-        detail=(
-            f"有限中文期刊题录检索：完成 {scan.result_pages}/{scan.requested_pages} 页；"
-            f"候选 {len(scan.records)} 条；窗口可列 {displayed} 条；"
-            f"缺少可信月份 {missing_month} 条；窗外 {outside_window} 条；"
-            f"先前已列 {previously_seen} 条；"
-            f"截断 {scan.incomplete_queries} 项；失败 {len(scan.failures)} 项。"
-            "万方标示出版时间不等于首次发表日，未验证全库覆盖。"
-        ),
-        detail_en=(
-            f"Bounded Chinese-journal search: {scan.result_pages}/{scan.requested_pages} pages; "
-            f"{len(scan.records)} leads, {displayed} displayed, {missing_month} without a "
-            f"reliable month, {outside_window} outside the window, "
-            f"{previously_seen} already listed, "
-            f"{scan.incomplete_queries} truncated scopes, {len(scan.failures)} failed scopes. "
-            "Wanfang's publication label is not a first-publication date; "
-            "full coverage is unverified."
-        ),
-    )
-
-
-def _wanfang_crosscheck(
-    config: WatchlistConfig,
-    records: tuple[CnkiRecord, ...],
-    *,
-    checked_at: datetime,
-    loader: Callable[..., WanfangScan],
-) -> tuple[WanfangScan | None, SourceCoverage | None]:
-    if not config.wanfang.enabled:
-        return None, None
-    if not records:
-        scan = WanfangScan((), checked_at, "success", 0, 0, 0)
-    else:
-        try:
-            scan = loader(
-                records,
-                max_checks=config.wanfang.max_checks,
-                checked_at=checked_at,
-                key_file=config.wanfang.key_file,
-            )
-        except Exception as error:  # Optional source failure cannot abort PhilPapers.
-            scan = WanfangScan((), checked_at, "failed", 0, len(records), 0, type(error).__name__)
-    return scan, SourceCoverage(
-        source="wanfang-cnki-crosscheck",
-        status=scan.status,
-        checked_at=checked_at,
-        detail=(
-            f"有限逐篇查询 {scan.attempted}/{scan.total_candidates} 条；"
-            f"分页未完 {scan.incomplete} 条；"
-            f"失败代码 {scan.failure or '无'}。未核对到不等于未收录；不证明首次发表。"
-        ),
-        detail_en=(
-            f"Bounded article queries {scan.attempted}/{scan.total_candidates}; "
-            f"incomplete pagination {scan.incomplete}; failure code {scan.failure or 'none'}. "
-            "No match does not prove absence or first publication."
-        ),
-    )
-
-
-def _cnki_review_assessments(
-    config: WatchlistConfig, scan: CnkiScan
-) -> tuple[tuple[CnkiAssessment, ...], SourceCoverage | None]:
-    path = config.cnki_space.reviewed_evidence
-    if path is None:
-        return (), None
-    try:
-        assessments = assess_cnki_records(scan.records, load_reviewed_evidence(path))
-    except CnkiReviewError as error:
-        return (), SourceCoverage(
-            source="cnki-reviewed-evidence",
-            status="failed",
-            checked_at=scan.checked_at,
-            detail=f"私人逐篇证据文件无法使用（{error}）；题录仍待核验。",
-            detail_en=(
-                f"Private reviewed evidence unavailable ({error}); metadata remains unverified."
-            ),
-        )
-    corroborated = sum(item.status == "corroborated" for item in assessments)
-    return assessments, SourceCoverage(
-        source="cnki-reviewed-evidence",
-        status="success",
-        checked_at=scan.checked_at,
-        detail=(
-            f"人工核对的题录 {corroborated} 条；只核对来源明确给出的字段，"
-            "不构成新论文或兴趣匹配确认。"
-        ),
-        detail_en=(
-            f"{corroborated} bibliographies manually corroborated; this does not confirm "
-            "new-paper status or interest-category membership."
-        ),
-    )
-
-
-def _cnki_work_overlaps(scan: CnkiScan, works: dict[str, WorkRecord]) -> tuple[CnkiOverlap, ...]:
-    peers = []
-    for work in works.values():
-        source_urls = tuple(
-            source_id
-            for source, source_id in work.source_ids
-            if source == SOURCE_NAME and source_id.startswith("https://philpapers.org/rec/")
-        )
-        if not source_urls:
-            continue
-        year = None
-        if work.publication_date is not None:
-            year_text = str(work.publication_date.value)[:4]
-            if year_text.isdecimal():
-                year = int(year_text)
-        peers.append(BibliographicPeer(work.title, work.authors, year, source_urls[0]))
-    return assess_cnki_overlaps(scan.records, tuple(peers))
 
 
 def _resolve_candidates_with_connection_reuse(
@@ -2608,7 +1778,7 @@ def run_on_demand(
     if max_fallback_candidates < 1:
         raise PipelineError("max_fallback_candidates must be a positive integer")
 
-    snapshot, profile = _load_runtime(
+    snapshot, profile = load_runtime(
         config,
         now=requested_at,
         allow_development_fixture=allow_development_fixture,
@@ -2616,7 +1786,7 @@ def run_on_demand(
     if progress is not None:
         progress("feeds", 0, len(config.feeds))
     if reviewed_feed_snapshots is None:
-        feed_snapshots = _load_all_feeds(
+        feed_snapshots = load_all_feeds(
             config,
             checked_at=requested_at,
             loader=feed_loader,
@@ -3163,7 +2333,7 @@ def run_on_demand(
         for source, detail in sorted(bibliographic_source_failures.items())
     )
     try:
-        official_issues = _official_issues_first_reviewed_in_window(
+        official_issues = official_issues_first_reviewed_in_window(
             config, window_start, window_end
         )
     except (OSError, ValueError, sqlite3.DatabaseError):
@@ -3195,78 +2365,13 @@ def run_on_demand(
                 ),
             ),
         )
-    cnki_query_plan = plan_chinese_queries(config)
-    cnki_scan = _load_cnki_issues(
-        config,
-        window_start=window_start,
-        window_end=window_end,
-        checked_at=requested_at,
-        loader=cnki_loader,
-        query_plan=cnki_query_plan,
+    journals = collect_journal_window(
+        config, window_start=window_start, window_end=window_end,
+        checked_at=requested_at, works=works, publisher_query=publisher_query,
+        cnki_loader=cnki_loader, wanfang_loader=wanfang_loader,
+        wanfang_discovery_loader=wanfang_discovery_loader,
     )
-    if cnki_scan is not None:
-        cnki_scan = _cnki_scan_with_dates(config, cnki_scan)
-        recent_issues, missing_month, outside_window = _cnki_issues_in_window(
-            cnki_scan.issues,
-            window_start=window_start,
-            window_end=window_end,
-            timezone=config.timezone,
-        )
-        recent_records = tuple(record for issue in recent_issues for record in issue.records)
-        recent_scan = replace(cnki_scan, issues=recent_issues, records=recent_records)
-        coverage += (
-            _cnki_coverage(
-                cnki_scan,
-                recent_issues=recent_issues,
-                missing_month=missing_month,
-                outside_window=outside_window,
-                query_plan=cnki_query_plan,
-            ),
-        )
-        cnki_assessments, review_coverage = _cnki_review_assessments(config, recent_scan)
-        cnki_overlaps = _cnki_work_overlaps(recent_scan, works)
-        wanfang_scan, wanfang_coverage = _wanfang_crosscheck(
-            config, recent_records, checked_at=requested_at, loader=wanfang_loader
-        )
-        if wanfang_coverage is not None:
-            coverage += (wanfang_coverage,)
-        if review_coverage is not None:
-            coverage += (review_coverage,)
-    else:
-        recent_issues = ()
-        missing_month = 0
-        outside_window = 0
-        cnki_assessments = ()
-        cnki_overlaps = ()
-        wanfang_scan = None
-    wanfang_discovery = _load_wanfang_discovery(
-        config,
-        window_start=window_start,
-        window_end=window_end,
-        checked_at=requested_at,
-        loader=wanfang_discovery_loader,
-        query_plan=cnki_query_plan,
-    )
-    if wanfang_discovery is not None:
-        recent_wanfang, wanfang_missing_month, wanfang_outside_window = _wanfang_records_in_window(
-            wanfang_discovery.records,
-            window_start=window_start,
-            window_end=window_end,
-            timezone=config.timezone,
-        )
-        coverage += (
-            _wanfang_discovery_coverage(
-                wanfang_discovery,
-                displayed=len(recent_wanfang),
-                missing_month=wanfang_missing_month,
-                outside_window=wanfang_outside_window,
-            ),
-        )
-    else:
-        recent_wanfang = ()
-    publisher_papers = search_publisher_papers(
-        config, publisher_query, window=(window_start, window_end),
-    )
+    coverage += journals.coverage
     report_markdown = render_on_demand_report(
         profile=profile,
         snapshot=snapshot,
@@ -3286,23 +2391,18 @@ def run_on_demand(
         matched_confirmed_source_arrivals=matched_confirmed_source_arrivals,
         show_recently_changed=show_recently_changed,
         official_issues=official_issues,
-        publisher_papers=publisher_papers,
-        cnki_issues=recent_issues if cnki_scan is not None else None,
-        cnki_assessments=cnki_assessments,
-        cnki_overlaps=cnki_overlaps,
-        wanfang_checks=wanfang_scan.checks if wanfang_scan is not None else (),
-        wanfang_discovery_records=recent_wanfang if wanfang_discovery is not None else None,
+        publisher_papers=journals.publisher,
+        cnki_issues=journals.displayed,
+        cnki_assessments=journals.assessments,
+        cnki_overlaps=journals.overlaps,
+        wanfang_checks=journals.checks,
+        wanfang_discovery_records=journals.discovery_displayed,
     )
     human_review_required, automatic_retry_required = unresolved_workload_counts(
         unresolved_reason_counts
     )
     stats = {
-        "publisher_article_leads": len(publisher_papers.papers) if publisher_papers else 0,
-        "cnki_issue_candidates": len(cnki_scan.issues) if cnki_scan is not None else 0,
-        "cnki_recent_issue_candidates": len(recent_issues),
-        "cnki_issue_month_unknown": missing_month,
-        "cnki_issue_outside_window": outside_window,
-        "cnki_source_failed": int(cnki_scan is not None and cnki_scan.status == "failed"),
+        **journals.stats,
         "feed_entries": sum(len(item.entries) for item in feed_snapshots),
         "unique_current_records": len(current_candidates),
         "candidate_records": len(candidates),
@@ -3513,7 +2613,7 @@ def run_weekly(
     if window_end > started_at:
         raise PipelineError("weekly window has not ended; use the latest completed week")
 
-    snapshot, profile = _load_runtime(
+    snapshot, profile = load_runtime(
         config,
         now=started_at,
         allow_development_fixture=dry_run,
@@ -3530,7 +2630,8 @@ def run_weekly(
     ):
         raise PipelineError("this weekly window was already committed successfully")
 
-    feed_snapshots = _load_all_feeds(config, checked_at=started_at, loader=feed_loader)
+    checkpoints = {key: state.get_checkpoint(key) for key in feed_keys} if not dry_run else {}
+    feed_snapshots = load_all_feeds(config, checked_at=started_at, loader=feed_loader)
     current_candidates = merge_feed_snapshots(feed_snapshots)
     oai_snapshot: OAIWindowSnapshot | None = None
     oai_failure: str | None = None
@@ -3809,7 +2910,7 @@ def run_weekly(
         for source, detail in sorted(bibliographic_source_failures.items())
     )
     try:
-        official_issues = _official_issues_first_reviewed_in_window(
+        official_issues = official_issues_first_reviewed_in_window(
             config, window_start, window_end
         )
     except (OSError, ValueError, sqlite3.DatabaseError):
@@ -3841,122 +2942,14 @@ def run_weekly(
                 ),
             ),
         )
-    cnki_query_plan = plan_chinese_queries(config)
-    cnki_scan = _load_cnki_issues(
-        config,
-        window_start=window_start,
-        window_end=window_end,
-        checked_at=started_at,
-        loader=cnki_loader,
-        query_plan=cnki_query_plan,
+    journals = collect_journal_window(
+        config, window_start=window_start, window_end=window_end,
+        checked_at=started_at, works=works, publisher_query=publisher_query,
+        cnki_loader=cnki_loader, wanfang_loader=wanfang_loader,
+        wanfang_discovery_loader=wanfang_discovery_loader,
+        history=state,
     )
-    cnki_baseline = cnki_scan is not None and state.get_checkpoint("cnki-space-issues") is None
-    cnki_window = ()
-    missing_month = outside_window = 0
-    if cnki_scan is not None:
-        cnki_scan = _cnki_scan_with_dates(config, cnki_scan)
-        cnki_window, missing_month, outside_window = _cnki_issues_in_window(
-            cnki_scan.issues,
-            window_start=window_start,
-            window_end=window_end,
-            timezone=config.timezone,
-        )
-    if cnki_scan is None:
-        cnki_report_issues = None
-    elif cnki_baseline:
-        cnki_report_issues = cnki_window
-    else:
-        known_issue_keys = state.known_cnki_issue_keys(
-            {issue.key for issue in cnki_window}, month_supported_only=True
-        )
-        cnki_report_issues = tuple(
-            issue for issue in cnki_window if issue.key not in known_issue_keys
-        )
-    if cnki_scan is not None:
-        report_scan = replace(
-            cnki_scan,
-            issues=cnki_report_issues or (),
-            records=tuple(record for issue in cnki_report_issues or () for record in issue.records),
-        )
-        coverage += (
-            _cnki_coverage(
-                cnki_scan,
-                recent_issues=cnki_report_issues or (),
-                missing_month=missing_month,
-                outside_window=outside_window,
-                weekly=True,
-                previously_seen=len(cnki_window) - len(cnki_report_issues or ()),
-                query_plan=cnki_query_plan,
-            ),
-        )
-        cnki_assessments, review_coverage = _cnki_review_assessments(config, report_scan)
-        cnki_overlaps = _cnki_work_overlaps(report_scan, works)
-        wanfang_records = tuple(
-            record for issue in cnki_report_issues or () for record in issue.records
-        )
-        wanfang_scan, wanfang_coverage = _wanfang_crosscheck(
-            config, wanfang_records, checked_at=started_at, loader=wanfang_loader
-        )
-        if wanfang_coverage is not None:
-            coverage += (wanfang_coverage,)
-        if review_coverage is not None:
-            coverage += (review_coverage,)
-    else:
-        cnki_assessments = ()
-        cnki_overlaps = ()
-        wanfang_scan = None
-    wanfang_discovery = _load_wanfang_discovery(
-        config,
-        window_start=window_start,
-        window_end=window_end,
-        checked_at=started_at,
-        loader=wanfang_discovery_loader,
-        query_plan=cnki_query_plan,
-    )
-    wanfang_baseline = (
-        wanfang_discovery is not None
-        and wanfang_discovery.result_pages > 0
-        and state.get_checkpoint("wanfang-discovery") is None
-    )
-    if wanfang_discovery is not None:
-        wanfang_window, wanfang_missing_month, wanfang_outside_window = _wanfang_records_in_window(
-            wanfang_discovery.records,
-            window_start=window_start,
-            window_end=window_end,
-            timezone=config.timezone,
-        )
-        known_wanfang_ids = state.known_wanfang_record_ids(
-            {record.record_id for record in wanfang_window}
-        )
-        wanfang_report_records = (
-            wanfang_window
-            if wanfang_baseline
-            else tuple(
-                record for record in wanfang_window if record.record_id not in known_wanfang_ids
-            )
-        )
-        coverage += (
-            _wanfang_discovery_coverage(
-                wanfang_discovery,
-                displayed=len(wanfang_report_records),
-                missing_month=wanfang_missing_month,
-                outside_window=wanfang_outside_window,
-                previously_seen=len(wanfang_window) - len(wanfang_report_records),
-            ),
-        )
-    else:
-        wanfang_window = ()
-        wanfang_report_records = None
-    publisher_papers = search_publisher_papers(
-        config, publisher_query, window=(window_start, window_end),
-    )
-    if publisher_papers and publisher_papers.papers:
-        reported = state.reported_publisher_articles({lead.key for lead in publisher_papers.papers})
-        publisher_papers = replace(
-            publisher_papers,
-            papers=tuple(lead for lead in publisher_papers.papers if lead.key not in reported),
-            already_reported=len(reported),
-        )
+    coverage += journals.coverage
     report_markdown = render_weekly_report(
         profile=profile,
         snapshot=snapshot,
@@ -3970,23 +2963,17 @@ def run_weekly(
         human_review_items=tuple(human_review_items),
         show_recently_changed=show_recently_changed,
         official_issues=official_issues,
-        publisher_papers=publisher_papers,
-        cnki_issues=cnki_report_issues,
-        cnki_baseline=cnki_baseline,
-        cnki_assessments=cnki_assessments,
-        cnki_overlaps=cnki_overlaps,
-        wanfang_checks=wanfang_scan.checks if wanfang_scan is not None else (),
-        wanfang_discovery_records=wanfang_report_records,
-        wanfang_discovery_baseline=wanfang_baseline,
+        publisher_papers=journals.publisher,
+        cnki_issues=journals.displayed,
+        cnki_baseline=journals.baseline,
+        cnki_assessments=journals.assessments,
+        cnki_overlaps=journals.overlaps,
+        wanfang_checks=journals.checks,
+        wanfang_discovery_records=journals.discovery_displayed,
+        wanfang_discovery_baseline=journals.discovery_baseline,
     )
     stats = {
-        "publisher_article_leads": len(publisher_papers.papers) if publisher_papers else 0,
-        "cnki_issue_candidates": len(cnki_scan.issues) if cnki_scan is not None else 0,
-        "cnki_new_issue_observations": 0 if cnki_baseline else len(cnki_report_issues or ()),
-        "cnki_window_issue_candidates": len(cnki_window),
-        "cnki_issue_month_unknown": missing_month,
-        "cnki_issue_outside_window": outside_window,
-        "cnki_source_failed": int(cnki_scan is not None and cnki_scan.status == "failed"),
+        **journals.stats,
         "feed_entries": sum(len(item.entries) for item in feed_snapshots),
         "unique_current_records": len(current_candidates),
         "new_source_records": len(new_candidates),
@@ -4033,58 +3020,79 @@ def run_weekly(
         local_start = window_start.astimezone(config.timezone).date().isoformat()
         local_end = window_end.astimezone(config.timezone).date().isoformat()
         filename = f"weekly-{local_start}--{local_end}.md"
-        report_path = report_writer(config.storage.report_directory, filename, report_markdown)
-        if before_commit is not None:
-            before_commit()
-        completed_at = started_at if fixed_now else datetime.now(UTC)
-        state.commit_weekly_run(
-            run_id=run_id,
-            window_start=window_start,
-            window_end=window_end,
-            started_at=started_at,
-            completed_at=completed_at,
-            report_path=str(report_path),
-            stats=stats,
-            taxonomy_snapshot_id=snapshot.snapshot_id,
-            interest_profile_id=profile.profile_id,
-            interest_profile_version=profile.version,
-            pipeline_version=PIPELINE_VERSION,
-            matching_rule_version=MATCHING_RULE_VERSION,
-            feeds=_feed_updates(feed_snapshots),
-            observations=_observations(
-                tuple(
-                    candidate
-                    for candidate in current_candidates
-                    if (candidate.source, candidate.source_id) not in deferred_keys
-                )
-            ),
-            outcomes=tuple(outcomes),
-            unresolved=tuple(unresolved_updates),
-            notifications=tuple(notifications),
-            interest_profile_snapshot=profile_snapshot,
-            # Future/earlier dated issues are counted in scan coverage, but must not
-            # consume a later eligible window during sequential catch-up. Keep
-            # undated observations so later corroboration retains their first sighting.
-            cnki_issues=(
-                tuple(
-                    issue
-                    for issue in cnki_scan.issues
-                    if issue in cnki_window or issue.label_month is None or issue.date_conflict
-                )
-                if cnki_scan is not None
-                else ()
-            ),
-            cnki_scan_completed=(cnki_scan is not None and not cnki_scan.failures),
-            publisher_article_keys=(
-                tuple(lead.key for lead in publisher_papers.papers) if publisher_papers else ()
-            ),
-            wanfang_discovery_ids=tuple(record.record_id for record in wanfang_window),
-            wanfang_discovery_completed=(
-                wanfang_discovery is not None
-                and wanfang_discovery.result_pages > 0
-                and not wanfang_discovery.failures
-            ),
-        )
+        # Serialize only publication. Network and rendering stay outside the write lock.
+        with state.transaction():
+            if state.has_successful_run(
+                run_kind="weekly", window_start=window_start, window_end=window_end,
+            ):
+                raise PipelineError("this weekly window was already committed successfully")
+            if any(state.get_checkpoint(k) != v for k, v in checkpoints.items()):
+                raise PipelineError("feed checkpoints changed during weekly run; retry")
+            if state.owns_report_path(config.storage.report_directory / filename):
+                raise PipelineError("report path already committed for another window")
+            report_path = report_writer(config.storage.report_directory, filename, report_markdown)
+            if before_commit is not None:
+                before_commit()
+            digest = hashlib.sha256(report_markdown.encode()).hexdigest()
+            if report_writer is write_report_atomic and (
+                hashlib.sha256(report_path.read_bytes()).hexdigest() != digest
+            ):
+                raise PipelineError("published report differs from generated content")
+            completed_at = started_at if fixed_now else datetime.now(UTC)
+            state.record_weekly_run(
+                report_sha256=digest,
+                run_id=run_id,
+                window_start=window_start,
+                window_end=window_end,
+                started_at=started_at,
+                completed_at=completed_at,
+                report_path=str(report_path),
+                stats=stats,
+                taxonomy_snapshot_id=snapshot.snapshot_id,
+                interest_profile_id=profile.profile_id,
+                interest_profile_version=profile.version,
+                pipeline_version=PIPELINE_VERSION,
+                matching_rule_version=MATCHING_RULE_VERSION,
+                feeds=_feed_updates(feed_snapshots),
+                observations=_observations(
+                    tuple(
+                        candidate
+                        for candidate in current_candidates
+                        if (candidate.source, candidate.source_id) not in deferred_keys
+                    )
+                ),
+                outcomes=tuple(outcomes),
+                unresolved=tuple(unresolved_updates),
+                notifications=tuple(notifications),
+                interest_profile_snapshot=profile_snapshot,
+                # Future/earlier dated issues are counted in scan coverage, but must not
+                # consume a later eligible window during sequential catch-up. Keep
+                # undated observations so later corroboration retains their first sighting.
+                cnki_issues=(
+                    tuple(
+                        issue
+                        for issue in journals.scan.issues
+                        if issue in journals.eligible
+                        or issue.label_month is None
+                        or issue.date_conflict
+                    )
+                    if journals.scan is not None
+                    else ()
+                ),
+                cnki_scan_completed=(journals.scan is not None and not journals.scan.failures),
+                publisher_article_keys=(
+                    tuple(lead.key for lead in journals.publisher.papers)
+                    if journals.publisher else ()
+                ),
+                wanfang_discovery_ids=tuple(
+                    record.record_id for record in journals.discovery_window
+                ),
+                wanfang_discovery_completed=(
+                    journals.discovery is not None
+                    and journals.discovery.result_pages > 0
+                    and not journals.discovery.failures
+                ),
+            )
 
     return WeeklyRunResult(
         run_id=run_id,
@@ -4138,7 +3146,7 @@ def run_weekly_catch_up(
                 "before the current profile became effective"
             )
 
-    current_taxonomy, current_profile = _load_runtime(
+    current_taxonomy, current_profile = load_runtime(
         config,
         now=as_of,
         allow_development_fixture=dry_run,

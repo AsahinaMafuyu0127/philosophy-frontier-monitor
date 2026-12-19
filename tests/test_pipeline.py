@@ -1,10 +1,11 @@
 from dataclasses import replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+import philosophy_frontier_monitor.feed_runtime as feed_runtime
 import philosophy_frontier_monitor.pipeline as pipeline
 from philosophy_frontier_monitor.config import (
     CnkiSpaceConfig,
@@ -132,7 +133,7 @@ def confirmed_resolver(candidate, taxonomy, _config, _start, _end, attempted_at)
 
 
 def allow_test_fixture_for_committing_run(monkeypatch):
-    monkeypatch.setattr(pipeline, "require_production_taxonomy", lambda _snapshot: None)
+    monkeypatch.setattr(feed_runtime, "require_production_taxonomy", lambda _snapshot: None)
 
 
 def test_cnki_weekly_first_scan_is_baseline_and_later_issue_is_reported_once(monkeypatch):
@@ -760,7 +761,7 @@ def test_catch_up_reconstructs_the_profile_effective_for_each_missed_window(monk
 
 
 def test_pending_proposal_is_validated_but_never_enters_active_interest_set():
-    _taxonomy, profile = pipeline._load_runtime(
+    _taxonomy, profile = pipeline.load_runtime(
         CONFIG_WITH_PROPOSAL,
         now=RUN_TIME,
         allow_development_fixture=True,
@@ -1250,7 +1251,7 @@ def test_weekly_pipeline_resolves_only_records_new_since_baseline(monkeypatch):
     assert run_context["taxonomy_snapshot_id"] == "philpapers-fixture:2026-09-05"
     assert run_context["interest_profile_id"] == "pfm:interest:test"
     assert run_context["interest_profile_version"] == 3
-    assert run_context["pipeline_version"] == "0.6.2"
+    assert run_context["pipeline_version"] == "0.7.0"
     assert run_context["matching_rule_version"] == "set_intersection_v1"
 
 
@@ -1820,7 +1821,7 @@ def test_future_weekly_window_rejected_before_runtime_sources_or_state(monkeypat
     def forbidden(*args, **kwargs):
         raise AssertionError("future windows must fail before runtime, sources, or writes")
 
-    monkeypatch.setattr(pipeline, "_load_runtime", forbidden)
+    monkeypatch.setattr(pipeline, "load_runtime", forbidden)
     with StateStore(":memory:") as state:
         before = tuple(state.connection.iterdump())
         with pytest.raises(PipelineError, match="weekly window has not ended"):
@@ -1832,3 +1833,95 @@ def test_future_weekly_window_rejected_before_runtime_sources_or_state(monkeypat
                 report_writer=forbidden,
             )
         assert tuple(state.connection.iterdump()) == before
+
+
+def test_interleaved_weekly_runs_preserve_winner(monkeypatch, workspace_tmp_path):
+    import hashlib
+
+    allow_test_fixture_for_committing_run(monkeypatch)
+    path = workspace_tmp_path / "shared.sqlite3"
+    config = replace(CONFIG, storage=replace(CONFIG.storage, report_directory=workspace_tmp_path))
+    options = dict(now=RUN_TIME, window_start=WINDOW_START, window_end=WINDOW_END,
+                   resolver=confirmed_resolver)
+    with StateStore(path) as first, StateStore(path) as second:
+        establish_baseline(
+            config, first, now=BASELINE_TIME, feed_loader=loader_for({"entries": (BASE_ENTRY,)}),
+            allow_development_fixture=True,
+        )
+        winners = []
+
+        def interleaved_loader(feed, checked_at):
+            winners.append(run_weekly(
+                config, first, **options,
+                feed_loader=loader_for({"entries": (BASE_ENTRY, NEW_ENTRY)}),
+            ))
+            return snapshot((BASE_ENTRY,), checked_at)
+
+        with pytest.raises(PipelineError, match="already committed"):
+            run_weekly(config, second, **options, feed_loader=interleaved_loader)
+        (winner,) = winners
+        with pytest.raises(PipelineError, match="path already committed"):
+            run_weekly(
+                config, second, now=RUN_TIME,
+                window_start=WINDOW_START + timedelta(minutes=1),
+                window_end=WINDOW_END + timedelta(minutes=1),
+                feed_loader=loader_for({"entries": (BASE_ENTRY,)}), resolver=confirmed_resolver,
+            )
+        assert winner.stats["notified"] == 1
+        assert winner.report_path.read_bytes() == winner.report_markdown.encode()
+        rows = first.connection.execute("SELECT run_id, report_sha256 FROM runs").fetchall()
+        assert [tuple(row) for row in rows] == [
+            (winner.run_id, hashlib.sha256(winner.report_path.read_bytes()).hexdigest())
+        ]
+
+def test_interrupted_publication_retry_and_read_only_audit(
+    monkeypatch, workspace_tmp_path, capsys,
+):
+    import json
+
+    from philosophy_frontier_monitor import cli
+
+    allow_test_fixture_for_committing_run(monkeypatch)
+    path = workspace_tmp_path / "audit.sqlite3"
+    config = replace(CONFIG, storage=replace(
+        CONFIG.storage, report_directory=workspace_tmp_path, state_database=path,
+    ))
+    monkeypatch.setattr(cli, "load_watchlist", lambda _: config)
+    holder = {"entries": (BASE_ENTRY,)}
+    loader = loader_for(holder)
+    options = dict(now=RUN_TIME, window_start=WINDOW_START, window_end=WINDOW_END,
+                   resolver=confirmed_resolver, feed_loader=loader)
+    with StateStore(path) as state:
+        establish_baseline(config, state, now=BASELINE_TIME, feed_loader=loader,
+                           allow_development_fixture=True)
+        original = state.get_checkpoint("philpapers-rss:74924")
+
+        def interrupt():
+            raise RuntimeError("interrupted")
+
+        with pytest.raises(RuntimeError, match="interrupted"):
+            run_weekly(config, state, before_commit=interrupt, **options)
+        assert not state.connection.in_transaction
+        assert state.get_checkpoint("philpapers-rss:74924") == original
+        assert not state.successful_run_windows(run_kind="weekly")
+        holder["entries"] = (BASE_ENTRY, NEW_ENTRY)
+        winner = run_weekly(config, state, **options)
+        assert winner.stats["notified"] == 1
+
+    def audit(status, code):
+        before = path.read_bytes()
+        assert cli.main(["weekly-audit", "--run-id", winner.run_id]) == code
+        data = json.loads(capsys.readouterr().out)
+        assert not data["state_advanced"]
+        assert data["reports"][0]["report_status"] == status
+        assert path.read_bytes() == before
+
+    audit("verified", 0)
+    winner.report_path.write_text("manually edited", encoding="utf-8")
+    audit("changed", 1)
+    assert winner.report_path.read_text(encoding="utf-8") == "manually edited"
+    with StateStore(path) as state, state.transaction():
+        state.connection.execute("UPDATE runs SET report_sha256 = NULL")
+    audit("no_recorded_digest", 0)
+    winner.report_path.unlink()
+    audit("missing", 1)

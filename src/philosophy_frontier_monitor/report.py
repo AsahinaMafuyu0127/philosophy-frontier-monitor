@@ -3,51 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime
 from html import escape
 from urllib.parse import quote
 
 from .cnki_review import CnkiAssessment, CnkiOverlap
-from .identity import IdentityComparison
 from .models import (
     DateValue,
-    FreshnessStatus,
     InterestProfile,
-    MatchDecision,
     MatchRecord,
     TaxonomySnapshot,
     WorkRecord,
-    WorkTypeEvidence,
     WorkTypeStatus,
 )
 from .official_journals import OfficialIssue, render_issue_leads
 from .publisher_search import PublisherSearchResult
+from .report_facts import HumanReviewItem, ReportFacts, SourceCoverage
 from .sources.cnki_space import CnkiIssue
 from .sources.wanfang import WanfangCheck, WanfangRecord, publication_month
-
-
-@dataclass(frozen=True, slots=True)
-class SourceCoverage:
-    source: str
-    status: str
-    checked_at: datetime
-    detail: str
-    detail_en: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class HumanReviewItem:
-    title: str
-    author_text: str | None
-    stable_url: str | None
-    reason_code: str
-    work_type_evidence: tuple[WorkTypeEvidence, ...] = ()
-    evidence_fingerprint: str | None = None
-    publication_date: DateValue | None = None
-    identity_comparisons: tuple[IdentityComparison, ...] = ()
-    identity_fingerprints: tuple[str, ...] = ()
-
 
 UNRESOLVED_REASON_LABELS = {
     "semantic_identity_review_required": "可能是译名或大幅改题版本，需要人工确认作品同一性",
@@ -597,78 +570,9 @@ def _category_names(category_ids: frozenset[str], snapshot: TaxonomySnapshot) ->
     )
 
 
-def _date_value_timestamp(value: date | datetime | str | None) -> float | None:
-    if isinstance(value, datetime):
-        aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return aware.astimezone(UTC).timestamp()
-    if isinstance(value, date):
-        return datetime.combine(value, time.min, tzinfo=UTC).timestamp()
-    if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        aware = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-        return aware.astimezone(UTC).timestamp()
-    return None
-
-
-def _report_sort_timestamp(work: WorkRecord, *, publication_first: bool) -> float:
-    evidence = work.publication_date if publication_first else work.availability_date
-    if evidence is not None:
-        timestamp = _date_value_timestamp(evidence.value)
-        if timestamp is not None:
-            return timestamp
-    return work.observed_at.astimezone(UTC).timestamp()
-
-
-def _sorted_match_group(
-    pairs: list[tuple[MatchRecord, WorkRecord]],
-    *,
-    publication_first: bool,
-) -> list[tuple[MatchRecord, WorkRecord]]:
-    return sorted(
-        pairs,
-        key=lambda pair: (
-            -_report_sort_timestamp(pair[1], publication_first=publication_first),
-            pair[1].title.casefold(),
-            pair[1].work_id,
-        ),
-    )
-
-
-def _group_notifying_matches(
-    notifying: list[MatchRecord],
-    works: dict[str, WorkRecord],
-) -> tuple[
-    list[tuple[MatchRecord, WorkRecord]],
-    list[tuple[MatchRecord, WorkRecord]],
-    list[tuple[MatchRecord, WorkRecord]],
-]:
-    published: list[tuple[MatchRecord, WorkRecord]] = []
-    arrived: list[tuple[MatchRecord, WorkRecord]] = []
-    changed: list[tuple[MatchRecord, WorkRecord]] = []
-    for match in notifying:
-        work = works.get(match.work_id)
-        if work is None:
-            raise ValueError(f"missing WorkRecord for match {match.match_id}")
-        pair = (match, work)
-        if work.freshness_status is FreshnessStatus.CONFIRMED_NEW:
-            published.append(pair)
-        elif work.freshness_event == "recently_changed_in_philarchive_oai":
-            changed.append(pair)
-        else:
-            arrived.append(pair)
-    return (
-        _sorted_match_group(published, publication_first=True),
-        _sorted_match_group(arrived, publication_first=False),
-        _sorted_match_group(changed, publication_first=False),
-    )
-
-
 def _append_work_lines(
     lines: list[str],
-    pairs: list[tuple[MatchRecord, WorkRecord]],
+    pairs: tuple[tuple[MatchRecord, WorkRecord], ...],
     snapshot: TaxonomySnapshot,
     *,
     start_index: int,
@@ -760,9 +664,9 @@ def render_weekly_report(
 ) -> str:
     """Render only works whose deterministic decision is ``notify``."""
 
-    selected_names = [item.category_name for item in profile.selected_categories]
-    notifying = [item for item in matches if item.decision is MatchDecision.NOTIFY]
-    published, arrived, changed = _group_notifying_matches(notifying, works)
+    facts = ReportFacts.build(profile, matches, works, coverage, publisher_papers)
+    selected_names, notifying = facts.selected_names, facts.notifying
+    published, arrived, changed = facts.published, facts.arrived, facts.changed
     lines = [
         "# 哲学前沿论文周报",
         "",
@@ -779,9 +683,7 @@ def render_weekly_report(
     ]
 
     if not notifying:
-        successful = any(item.status == "success" for item in coverage)
-        failed = any(item.status not in {"success", "local_only"} for item in coverage)
-        if successful and not failed:
+        if facts.coverage_ok:
             lines.extend(
                 [
                     "本周在已成功检查的数据源中，没有发现同时通过新论文门槛和标签门槛的作品。",
@@ -1005,9 +907,9 @@ def _render_weekly_report_en(
 ) -> str:
     """Render the English version of a weekly report from the same evidence."""
 
-    selected_names = [item.category_name for item in profile.selected_categories]
-    notifying = [item for item in matches if item.decision is MatchDecision.NOTIFY]
-    published, arrived, changed = _group_notifying_matches(notifying, works)
+    facts = ReportFacts.build(profile, matches, works, coverage, publisher_papers)
+    selected_names, notifying = facts.selected_names, facts.notifying
+    published, arrived, changed = facts.published, facts.arrived, facts.changed
     lines = [
         "# Philosophy Frontier Weekly Report",
         "",
@@ -1026,9 +928,7 @@ def _render_weekly_report_en(
     ]
 
     if not notifying:
-        successful = any(item.status == "success" for item in coverage)
-        failed = any(item.status not in {"success", "local_only"} for item in coverage)
-        if successful and not failed:
+        if facts.coverage_ok:
             lines.extend(
                 [
                     "No work passed both the new-paper and category gates in the sources "

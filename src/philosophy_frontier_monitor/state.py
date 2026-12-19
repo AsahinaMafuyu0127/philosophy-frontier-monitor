@@ -14,7 +14,7 @@ from pathlib import Path
 from .models import Notification
 from .sources.cnki_space import CnkiIssue
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +323,7 @@ class StateStore:
                 WHERE status = 'success';
                 """
             )
+            self._add_column_if_missing("runs", "report_sha256", "TEXT")
             self._add_column_if_missing(
                 "runs",
                 "taxonomy_snapshot_id",
@@ -383,11 +384,10 @@ class StateStore:
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self.connection.commit()
         except BaseException:
             self.connection.rollback()
             raise
-        else:
-            self.connection.commit()
 
     def get_checkpoint(self, source: str) -> Checkpoint | None:
         row = self.connection.execute(
@@ -475,6 +475,13 @@ class StateStore:
             (run_kind, window_start.isoformat(), window_end.isoformat()),
         ).fetchone()
         return row is not None
+
+    def owns_report_path(self, path: Path) -> bool:
+        """Distinct instants can map to the same local-date filename."""
+        return self.connection.execute(
+            "SELECT 1 FROM runs WHERE status = 'success' AND report_path = ? LIMIT 1",
+            (str(path.resolve()),),
+        ).fetchone() is not None
 
     def successful_run_windows(
         self,
@@ -946,7 +953,12 @@ class StateStore:
                     ),
                 )
 
-    def commit_weekly_run(
+    def commit_weekly_run(self, **fields) -> None:
+        """Commit a prepared run outside the file publication workflow."""
+        with self.transaction():
+            self.record_weekly_run(**fields)
+
+    def record_weekly_run(
         self,
         *,
         run_id: str,
@@ -972,176 +984,179 @@ class StateStore:
         publisher_article_keys: tuple[str, ...] = (),
         wanfang_discovery_ids: tuple[str, ...] = (),
         wanfang_discovery_completed: bool = False,
+        report_sha256: str | None = None,
     ) -> None:
         """Commit a completed report and every associated state change together."""
 
         unresolved_keys = {(item.source, item.source_id) for item in unresolved}
-        with self.transaction():
-            for issue in cnki_issues:
-                self._upsert_cnki_issue(issue)
-            self.connection.executemany(
-                "INSERT OR IGNORE INTO publisher_article_reports VALUES (?, ?)",
-                ((key, completed_at.isoformat()) for key in publisher_article_keys),
-            )
-            for record_id in wanfang_discovery_ids:
-                self.connection.execute(
-                    """
-                    INSERT INTO wanfang_discovery_records(record_id, first_seen_at, last_seen_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(record_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
-                    """,
-                    (record_id, completed_at.isoformat(), completed_at.isoformat()),
-                )
-            if wanfang_discovery_completed:
-                self.connection.execute(
-                    """
-                    INSERT INTO checkpoints(source, cursor, window_end, completed_at)
-                    VALUES ('wanfang-discovery', NULL, ?, ?)
-                    ON CONFLICT(source) DO UPDATE SET
-                        window_end = excluded.window_end,
-                        completed_at = excluded.completed_at
-                    """,
-                    (window_end.isoformat(), completed_at.isoformat()),
-                )
-            if cnki_scan_completed:
-                self.connection.execute(
-                    """
-                    INSERT INTO checkpoints(source, cursor, window_end, completed_at)
-                    VALUES ('cnki-space-issues', NULL, ?, ?)
-                    ON CONFLICT(source) DO UPDATE SET
-                        window_end = excluded.window_end,
-                        completed_at = excluded.completed_at
-                    """,
-                    (window_end.isoformat(), completed_at.isoformat()),
-                )
-            if interest_profile_snapshot is not None:
-                self._register_interest_profile(
-                    interest_profile_snapshot,
-                    recorded_at=completed_at,
-                )
-            for observation in observations:
-                self._upsert_observation(observation, initial_status="pending")
-
-            for outcome in outcomes:
-                self.connection.execute(
-                    """
-                    UPDATE source_records
-                    SET processing_status = ?, work_id = ?, last_processed_at = ?
-                    WHERE source = ? AND source_id = ?
-                    """,
-                    (
-                        outcome.status,
-                        outcome.work_id,
-                        completed_at.isoformat(),
-                        outcome.source,
-                        outcome.source_id,
-                    ),
-                )
-                if (outcome.source, outcome.source_id) not in unresolved_keys:
-                    self.connection.execute(
-                        "DELETE FROM unresolved_records WHERE source = ? AND source_id = ?",
-                        (outcome.source, outcome.source_id),
-                    )
-
-            for item in unresolved:
-                self.connection.execute(
-                    """
-                    INSERT INTO unresolved_records(
-                        source, source_id, reason_code, detail, attempts,
-                        last_attempted_at, next_retry_at
-                    ) VALUES (?, ?, ?, ?, 1, ?, ?)
-                    ON CONFLICT(source, source_id) DO UPDATE SET
-                        reason_code = excluded.reason_code,
-                        detail = excluded.detail,
-                        attempts = unresolved_records.attempts + 1,
-                        last_attempted_at = excluded.last_attempted_at,
-                        next_retry_at = excluded.next_retry_at
-                    """,
-                    (
-                        item.source,
-                        item.source_id,
-                        item.reason_code,
-                        item.detail,
-                        item.attempted_at.isoformat(),
-                        item.next_retry_at.isoformat(),
-                    ),
-                )
-
-            for notification in notifications:
-                self.connection.execute(
-                    """
-                    INSERT OR IGNORE INTO notifications(
-                        notification_id, work_id, match_id, report_window_start,
-                        report_window_end, notification_type, created_at,
-                        matched_category_ids
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        notification.notification_id,
-                        notification.work_id,
-                        notification.match_id,
-                        notification.report_window_start.isoformat(),
-                        notification.report_window_end.isoformat(),
-                        notification.notification_type,
-                        notification.created_at.isoformat(),
-                        json.dumps(sorted(notification.matched_category_ids)),
-                    ),
-                )
-
-            for feed in feeds:
-                self.connection.execute(
-                    """
-                    UPDATE feed_subscriptions
-                    SET last_successful_scan_at = ?, last_entry_count = ?,
-                        last_content_hash = ?
-                    WHERE feed_key = ?
-                    """,
-                    (
-                        feed.checked_at.isoformat(),
-                        feed.entry_count,
-                        feed.content_hash,
-                        feed.feed_key,
-                    ),
-                )
-                self.connection.execute(
-                    """
-                    INSERT INTO checkpoints(source, cursor, window_end, completed_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(source) DO UPDATE SET
-                        cursor = excluded.cursor,
-                        window_end = excluded.window_end,
-                        completed_at = excluded.completed_at
-                    """,
-                    (
-                        feed.feed_key,
-                        feed.content_hash,
-                        window_end.isoformat(),
-                        completed_at.isoformat(),
-                    ),
-                )
-
+        if not self.connection.in_transaction:
+            raise RuntimeError("weekly publication requires a write transaction")
+        for issue in cnki_issues:
+            self._upsert_cnki_issue(issue)
+        self.connection.executemany(
+            "INSERT OR IGNORE INTO publisher_article_reports VALUES (?, ?)",
+            ((key, completed_at.isoformat()) for key in publisher_article_keys),
+        )
+        for record_id in wanfang_discovery_ids:
             self.connection.execute(
                 """
-                INSERT INTO runs(
-                    run_id, run_kind, window_start, window_end, started_at,
-                    completed_at, status, report_path, stats_json,
-                    taxonomy_snapshot_id, interest_profile_id,
-                    interest_profile_version, pipeline_version,
-                    matching_rule_version
-                ) VALUES (?, 'weekly', ?, ?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO wanfang_discovery_records(record_id, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(record_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (record_id, completed_at.isoformat(), completed_at.isoformat()),
+            )
+        if wanfang_discovery_completed:
+            self.connection.execute(
+                """
+                INSERT INTO checkpoints(source, cursor, window_end, completed_at)
+                VALUES ('wanfang-discovery', NULL, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    window_end = excluded.window_end,
+                    completed_at = excluded.completed_at
+                """,
+                (window_end.isoformat(), completed_at.isoformat()),
+            )
+        if cnki_scan_completed:
+            self.connection.execute(
+                """
+                INSERT INTO checkpoints(source, cursor, window_end, completed_at)
+                VALUES ('cnki-space-issues', NULL, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    window_end = excluded.window_end,
+                    completed_at = excluded.completed_at
+                """,
+                (window_end.isoformat(), completed_at.isoformat()),
+            )
+        if interest_profile_snapshot is not None:
+            self._register_interest_profile(
+                interest_profile_snapshot,
+                recorded_at=completed_at,
+            )
+        for observation in observations:
+            self._upsert_observation(observation, initial_status="pending")
+
+        for outcome in outcomes:
+            self.connection.execute(
+                """
+                UPDATE source_records
+                SET processing_status = ?, work_id = ?, last_processed_at = ?
+                WHERE source = ? AND source_id = ?
                 """,
                 (
-                    run_id,
-                    window_start.isoformat(),
-                    window_end.isoformat(),
-                    started_at.isoformat(),
+                    outcome.status,
+                    outcome.work_id,
                     completed_at.isoformat(),
-                    report_path,
-                    json.dumps(stats, sort_keys=True),
-                    taxonomy_snapshot_id,
-                    interest_profile_id,
-                    interest_profile_version,
-                    pipeline_version,
-                    matching_rule_version,
+                    outcome.source,
+                    outcome.source_id,
                 ),
             )
+            if (outcome.source, outcome.source_id) not in unresolved_keys:
+                self.connection.execute(
+                    "DELETE FROM unresolved_records WHERE source = ? AND source_id = ?",
+                    (outcome.source, outcome.source_id),
+                )
+
+        for item in unresolved:
+            self.connection.execute(
+                """
+                INSERT INTO unresolved_records(
+                    source, source_id, reason_code, detail, attempts,
+                    last_attempted_at, next_retry_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(source, source_id) DO UPDATE SET
+                    reason_code = excluded.reason_code,
+                    detail = excluded.detail,
+                    attempts = unresolved_records.attempts + 1,
+                    last_attempted_at = excluded.last_attempted_at,
+                    next_retry_at = excluded.next_retry_at
+                """,
+                (
+                    item.source,
+                    item.source_id,
+                    item.reason_code,
+                    item.detail,
+                    item.attempted_at.isoformat(),
+                    item.next_retry_at.isoformat(),
+                ),
+            )
+
+        for notification in notifications:
+            self.connection.execute(
+                """
+                INSERT OR IGNORE INTO notifications(
+                    notification_id, work_id, match_id, report_window_start,
+                    report_window_end, notification_type, created_at,
+                    matched_category_ids
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    notification.notification_id,
+                    notification.work_id,
+                    notification.match_id,
+                    notification.report_window_start.isoformat(),
+                    notification.report_window_end.isoformat(),
+                    notification.notification_type,
+                    notification.created_at.isoformat(),
+                    json.dumps(sorted(notification.matched_category_ids)),
+                ),
+            )
+
+        for feed in feeds:
+            self.connection.execute(
+                """
+                UPDATE feed_subscriptions
+                SET last_successful_scan_at = ?, last_entry_count = ?,
+                    last_content_hash = ?
+                WHERE feed_key = ?
+                """,
+                (
+                    feed.checked_at.isoformat(),
+                    feed.entry_count,
+                    feed.content_hash,
+                    feed.feed_key,
+                ),
+            )
+            self.connection.execute(
+                """
+                INSERT INTO checkpoints(source, cursor, window_end, completed_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    cursor = excluded.cursor,
+                    window_end = excluded.window_end,
+                    completed_at = excluded.completed_at
+                """,
+                (
+                    feed.feed_key,
+                    feed.content_hash,
+                    window_end.isoformat(),
+                    completed_at.isoformat(),
+                ),
+            )
+
+        self.connection.execute(
+            """
+            INSERT INTO runs(
+                run_id, run_kind, window_start, window_end, started_at,
+                completed_at, status, report_path, stats_json,
+                taxonomy_snapshot_id, interest_profile_id,
+                interest_profile_version, pipeline_version,
+                matching_rule_version, report_sha256
+            ) VALUES (?, 'weekly', ?, ?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                window_start.isoformat(),
+                window_end.isoformat(),
+                started_at.isoformat(),
+                completed_at.isoformat(),
+                report_path,
+                json.dumps(stats, sort_keys=True),
+                taxonomy_snapshot_id,
+                interest_profile_id,
+                interest_profile_version,
+                pipeline_version,
+                matching_rule_version,
+                report_sha256,
+            ),
+        )

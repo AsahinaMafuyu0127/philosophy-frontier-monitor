@@ -10,14 +10,14 @@ from pathlib import Path
 
 from philosophy_frontier_monitor.cnki_dates import enrich_cnki_scan_with_dates
 from philosophy_frontier_monitor.config import load_watchlist, plan_chinese_queries
+from philosophy_frontier_monitor.feed_runtime import load_runtime
+from philosophy_frontier_monitor.journal_evidence import load_cnki_issues, scan_cnki
 from philosophy_frontier_monitor.pipeline import (
-    _load_cnki_issues,
-    _load_runtime,
-    _scan_cnki,
     latest_due_week,
     on_demand_window,
 )
 from philosophy_frontier_monitor.publisher_search import publisher_keywords, search_publisher_papers
+from philosophy_frontier_monitor.report_facts import coverage_gaps, journal_stats
 from philosophy_frontier_monitor.search import SearchOptions, search_category_groups
 from philosophy_frontier_monitor.sources.cnki_space import scan_cnki_space
 
@@ -40,7 +40,7 @@ def main() -> int:
         args.year_from is not None or args.year_to is not None or args.category
     ):
         parser.error("year and category filters require --mode search")
-    taxonomy, profile = _load_runtime(
+    taxonomy, profile = load_runtime(
         config, now=now, allow_development_fixture=config.allow_fixture_for_dry_run,
     )
     scope = profile.expanded_category_ids
@@ -69,7 +69,7 @@ def main() -> int:
             and args.year_to - args.year_from <= 1 else (None,)
         )
         if config.cnki_space.enabled:
-            scan = _scan_cnki(
+            scan = scan_cnki(
                 config, query_plan, years=years, checked_at=now, loader=scan_cnki_space,
             )
     else:
@@ -80,7 +80,7 @@ def main() -> int:
             )
         else:
             start, end = on_demand_window(config, now=now, lookback_days=args.days)
-        scan = _load_cnki_issues(
+        scan = load_cnki_issues(
             config, window_start=start, window_end=end, checked_at=now, loader=scan_cnki_space,
             query_plan=query_plan,
         )
@@ -111,6 +111,7 @@ def main() -> int:
             "year": article.year, "issue": article.issue, "title": article.title,
             "author": article.author, "article_url": article.url,
             "issue_url": article.issue_url, "date_conflict": lead.date_conflict,
+            "reason": "conflicting_dates" if lead.date_conflict else "missing_date",
             "date_evidence_urls": lead.date_evidence_urls,
         })
     print(json.dumps({
@@ -123,6 +124,9 @@ def main() -> int:
             key: value for key, value in asdict(query_plan).items() if key != "terms"
         },
         "state_mutated": False,
+        "journal_coverage_gaps": coverage_gaps(journal_stats(
+            publisher, query_plan, scan, config.cnki_space.enabled,
+        )),
         "publisher_status": publisher.status if publisher else "not_requested",
         "publisher_date_reviews": publisher_date_reviews,
         "issues": [{

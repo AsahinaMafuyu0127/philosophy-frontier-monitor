@@ -13,6 +13,7 @@ import pytest
 
 from philosophy_frontier_monitor import cli
 from philosophy_frontier_monitor.cnki_dates import _official_months_for_cnki
+from philosophy_frontier_monitor.journal_evidence import official_issues_first_reviewed_in_window
 from philosophy_frontier_monitor.official_journals import (
     issues_in_window,
     list_issues,
@@ -22,7 +23,6 @@ from philosophy_frontier_monitor.official_journals import (
     review_observed_issue,
     wechat_discovery_plan,
 )
-from philosophy_frontier_monitor.pipeline import _official_issues_first_reviewed_in_window
 from philosophy_frontier_monitor.sources.cnki_space import CnkiIssue
 
 
@@ -267,12 +267,12 @@ def test_weekly_uses_first_review_date_and_does_not_repeat_monthly_issue(tmp_pat
         storage=SimpleNamespace(state_database=tmp_path / "state.sqlite3"),
         timezone=ZoneInfo("Asia/Shanghai"),
     )
-    first_week = _official_issues_first_reviewed_in_window(
+    first_week = official_issues_first_reviewed_in_window(
         config,
         datetime(2026, 9, 21, tzinfo=UTC),
         datetime(2026, 9, 28, tzinfo=UTC),
     )
-    later_week = _official_issues_first_reviewed_in_window(
+    later_week = official_issues_first_reviewed_in_window(
         config,
         datetime(2026, 9, 28, tzinfo=UTC),
         datetime(2026, 10, 5, tzinfo=UTC),
@@ -298,12 +298,12 @@ def test_first_reviewed_issue_is_visible_without_publication_month_gate(tmp_path
         storage=SimpleNamespace(state_database=tmp_path / "state.sqlite3"),
         timezone=ZoneInfo("Asia/Shanghai"),
     )
-    selected = _official_issues_first_reviewed_in_window(
+    selected = official_issues_first_reviewed_in_window(
         config, datetime(2026, 9, 21, tzinfo=UTC), datetime(2026, 9, 28, tzinfo=UTC),
     )
     assert len(selected) == 1
     assert selected[0].announcement_on == dates.get("announcement_on")
-    assert _official_issues_first_reviewed_in_window(
+    assert official_issues_first_reviewed_in_window(
         config, datetime(2026, 9, 28, tzinfo=UTC), datetime(2026, 10, 5, tzinfo=UTC),
     ) == ()
 
@@ -322,12 +322,12 @@ def test_september_wechat_issue_first_reviewed_in_october_keeps_its_dates(tmp_pa
         storage=SimpleNamespace(state_database=tmp_path / "state.sqlite3"),
         timezone=ZoneInfo("Asia/Shanghai"),
     )
-    selected = _official_issues_first_reviewed_in_window(
+    selected = official_issues_first_reviewed_in_window(
         config, datetime(2026, 10, 5, tzinfo=UTC), datetime(2026, 10, 12, tzinfo=UTC)
     )
     assert len(selected) == 1
     assert selected[0].label_month == "2026-09"
     assert selected[0].announcement_on == "2026-10-09"
-    assert _official_issues_first_reviewed_in_window(
+    assert official_issues_first_reviewed_in_window(
         config, datetime(2026, 9, 28, tzinfo=UTC), datetime(2026, 10, 5, tzinfo=UTC)
     ) == ()

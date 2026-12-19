@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import WatchlistConfig
-from .pipeline import FeedSnapshot
+from .feed_runtime import FeedSnapshot
 from .sources.philpapers_rss import FeedEntry
 
 

@@ -14,8 +14,8 @@ from xml.etree import ElementTree
 import httpx
 
 from .config import FeedConfig
+from .feed_runtime import load_philpapers_feed
 from .http_retry import BoundedRequestError, request_with_retry
-from .pipeline import load_philpapers_feed
 from .sources.crossref import API_URL as CROSSREF_API_URL
 from .sources.crossref import DEFAULT_USER_AGENT as CROSSREF_USER_AGENT
 from .sources.openalex import API_URL as OPENALEX_API_URL

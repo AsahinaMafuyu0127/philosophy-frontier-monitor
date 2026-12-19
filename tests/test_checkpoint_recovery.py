@@ -132,7 +132,7 @@ def test_schema_two_run_table_is_migrated_without_rebuilding_database(monkeypatc
     assert schema_version == str(SCHEMA_VERSION)
 
 
-@pytest.mark.parametrize("original_schema", ["4", "5", "6"])
+@pytest.mark.parametrize("original_schema", ["4", "5", "6", "7"])
 def test_file_schema_upgrade_creates_verified_backup(original_schema):
     database = Path("var") / f"test-state-upgrade-{uuid.uuid4().hex}.sqlite3"
     backup = None

@@ -65,6 +65,7 @@ from .pipeline import (
 )
 from .publisher_search import publisher_keywords
 from .release_check import audit_release
+from .report_facts import coverage_gaps
 from .review_feed_snapshots import load_review_feed_snapshots, serialize_feed_snapshots
 from .scope_estimate import estimate_interest_scope
 from .search import PaperSearchResult, SearchOptions, run_paper_search
@@ -87,6 +88,7 @@ from .wechat_discovery import (
     normalize_post_url,
     review_candidate_issue,
 )
+from .weekly_audit import audit_weekly_reports
 from .work_type_reviews import load_work_type_reviews, work_type_evidence_fingerprint
 from .work_types import SUPPORTED_CANONICAL_WORK_TYPES
 
@@ -642,6 +644,17 @@ def _release_check(args: argparse.Namespace) -> int:
     return 0 if audit.release_ready else 1
 
 
+def _weekly_audit(args: argparse.Namespace) -> int:
+    storage = load_watchlist(args.config).storage
+    if not storage.state_database.is_file():
+        raise ValueError("no weekly database to audit")
+    with StateStore(storage.state_database, preview=True) as state:
+        reports = audit_weekly_reports(state, storage.report_directory, args.run_id)
+    ok = all(row["report_status"] in {"verified", "no_recorded_digest"} for row in reports)
+    _emit({"operation": "weekly-audit", "ok": ok, "reports": reports, "state_advanced": False})
+    return 0 if ok else 1
+
+
 def _baseline(args: argparse.Namespace) -> int:
     config = load_watchlist(args.config)
     with (
@@ -681,6 +694,7 @@ def _write_review_queue(path: Path, result: OnDemandRunResult | WeeklyRunResult)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
+        "journal_coverage_gaps": coverage_gaps(result.stats),
         "window_start": result.window_start.isoformat(),
         "window_end": result.window_end.isoformat(),
         "items": [
@@ -1027,6 +1041,7 @@ def _write_search_review_queue(path: Path, result: PaperSearchResult) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
+        "journal_coverage_gaps": coverage_gaps(result.stats),
         "mode": "search",
         "queried_at": result.queried_at.isoformat(),
         "items": [
@@ -1495,6 +1510,11 @@ def _catch_up(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pfm", description="Philosophy Frontier Monitor")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    audit = subparsers.add_parser("weekly-audit", help="check stored weekly reports read-only")
+    audit.add_argument("--config", default=str(_default_watchlist()))
+    audit.add_argument("--run-id", help="restrict the audit to one committed run")
+    audit.set_defaults(handler=_weekly_audit)
 
     journal_watch = subparsers.add_parser(
         "journal-watch",

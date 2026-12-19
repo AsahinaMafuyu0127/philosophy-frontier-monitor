@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+import philosophy_frontier_monitor.feed_runtime as feed_runtime
 import philosophy_frontier_monitor.pipeline as pipeline
 from philosophy_frontier_monitor import cli
 from philosophy_frontier_monitor.config import CnkiSpaceConfig, load_watchlist
@@ -229,7 +230,7 @@ def test_publisher_abstract_finds_article_without_cnki_in_all_modes(
     assert pull.report_markdown.index("## 刊方论文线索") < pull.report_markdown.index("## 匹配论文")
     assert not config.storage.state_database.exists()
 
-    monkeypatch.setattr(pipeline, "require_production_taxonomy", lambda _snapshot: None)
+    monkeypatch.setattr(feed_runtime, "require_production_taxonomy", lambda _snapshot: None)
     next_end = end + timedelta(days=7)
     with StateStore(config.storage.state_database) as state:
         establish_baseline(
@@ -244,6 +245,13 @@ def test_publisher_abstract_finds_article_without_cnki_in_all_modes(
     assert "刊方论文线索（1）" in first.report_markdown
     assert "Publisher article leads (1)" in first.report_markdown
     assert second.stats["publisher_article_leads"] == 0
+    assert second.stats["publisher_already_reported"] == 1
+    assert undated.stats["publisher_missing_or_conflicting_dates"] == 1
+    for result in (search, pull, first, second):
+        assert result.stats["publisher_local_only"] == 1
+        assert result.stats["publisher_read_failed"] == 0
+        assert result.stats["publisher_searched_articles"] > 0
+        assert result.stats["publisher_with_article_text"] > 0
     assert "先前周报已列 1 条" in second.report_markdown
     assert title not in second.report_markdown
     assert db.read_bytes() == immutable_pub
@@ -323,7 +331,7 @@ def test_fresh_profile_search_pull_weekly_and_reviewed_issue_journey(
     assert "期刊官方发布渠道：本窗口首次核实的期次" in pull.report_markdown
     assert pull.stats["cnki_recent_issue_candidates"] == 1
 
-    monkeypatch.setattr(pipeline, "require_production_taxonomy", lambda _snapshot: None)
+    monkeypatch.setattr(feed_runtime, "require_production_taxonomy", lambda _snapshot: None)
     reviewed_at = datetime.fromisoformat(reviewed.reviewed_at).astimezone(UTC)
     first_start = reviewed_at - timedelta(days=1)
     first_end = first_start + timedelta(days=7)
@@ -406,7 +414,7 @@ def test_fresh_profile_with_chinese_sources_off_never_calls_them(
     )
     assert pull.stats["cnki_recent_issue_candidates"] == 0
 
-    monkeypatch.setattr(pipeline, "require_production_taxonomy", lambda _snapshot: None)
+    monkeypatch.setattr(feed_runtime, "require_production_taxonomy", lambda _snapshot: None)
     start = now - timedelta(days=7)
     with StateStore(config.storage.state_database) as state:
         establish_baseline(
